@@ -2,24 +2,35 @@ import "dotenv/config";
 
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { requireProject, searchProject } from "@/lib/search/search";
+import { z } from "zod";
+import { requireProjectByIdOrSlug } from "@/lib/projects/service";
+import { searchProject } from "@/lib/search/search";
 import { buildContextBundle } from "@/lib/search/context";
+import { prisma } from "@/lib/prisma";
+import { jobQueue } from "@/lib/jobs/queue";
 
-const EVALS_DIR = "data/evals";
+const EVALS_DIR = "tests/fixtures/evals";
 const K_VALUES = [5, 10];
 
 const DEFAULT_LIMIT = 10;
 const DEFAULT_FLOOR = 0.5;
 
-interface EvalQuestion {
-  id: string;
-  projectSlug: string;
-  query: string;
-  mode?: "hybrid" | "lexical" | "semantic" | "symbol";
-  expectedFiles: string[];
-  expectedSymbols?: string[];
-  notes?: string;
-}
+const evalQuestionSchema = z.object({
+  id: z.string().min(1),
+  projectSlug: z.string().min(1),
+  query: z.string().min(1),
+  mode: z.enum(["hybrid", "lexical", "semantic", "symbol"]).optional(),
+  expectedFiles: z.array(z.string()),
+  expectedSymbols: z.array(z.string()).optional(),
+  notes: z.string().optional(),
+});
+
+const evalFileSchema = z.union([
+  z.array(evalQuestionSchema),
+  z.object({ questions: z.array(evalQuestionSchema) }),
+]);
+
+type EvalQuestion = z.infer<typeof evalQuestionSchema>;
 
 interface QuestionResult {
   id: string;
@@ -37,16 +48,24 @@ interface QuestionResult {
 
 interface CliArgs {
   project?: string;
+  dir: string;
   limit: number;
   floor: number;
   json: boolean;
 }
 
 function parseArgs(argv: string[]): CliArgs {
-  const out: CliArgs = { project: undefined, limit: DEFAULT_LIMIT, floor: DEFAULT_FLOOR, json: false };
+  const out: CliArgs = {
+    project: undefined,
+    dir: EVALS_DIR,
+    limit: DEFAULT_LIMIT,
+    floor: DEFAULT_FLOOR,
+    json: false,
+  };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--project" && i + 1 < argv.length) out.project = argv[++i];
+    else if (arg === "--dir" && i + 1 < argv.length) out.dir = argv[++i];
     else if (arg === "--limit" && i + 1 < argv.length) {
       const n = Number(argv[++i]);
       if (Number.isFinite(n)) out.limit = Math.max(1, Math.min(50, Math.floor(n)));
@@ -58,18 +77,51 @@ function parseArgs(argv: string[]): CliArgs {
   return out;
 }
 
-async function loadQuestions(dir: string): Promise<EvalQuestion[]> {
-  const entries = await readdir(dir).catch(() => []);
-  const questions: EvalQuestion[] = [];
-  for (const name of entries) {
-    if (!name.endsWith(".json")) continue;
-    const parsed = JSON.parse(await readFile(join(dir, name), "utf8")) as unknown;
-    const list = Array.isArray(parsed)
-      ? parsed
-      : (parsed as { questions?: EvalQuestion[] }).questions ?? [];
-    questions.push(...(list as EvalQuestion[]));
+interface LoadedQuestions {
+  questions: EvalQuestion[];
+  errors: string[];
+}
+
+/**
+ * Loads every `.json` question file in a directory. A malformed or invalid
+ * file yields a per-file error (collected in `errors`) instead of aborting
+ * the whole run; the caller turns any collected error into a non-zero exit.
+ */
+async function loadQuestions(dir: string): Promise<LoadedQuestions> {
+  let entries: string[];
+  try {
+    entries = await readdir(dir);
+  } catch (err) {
+    return {
+      questions: [],
+      errors: [`Could not read eval directory "${dir}": ${(err as Error).message}`],
+    };
   }
-  return questions;
+  const questions: EvalQuestion[] = [];
+  const errors: string[] = [];
+  for (const name of entries.sort()) {
+    if (!name.endsWith(".json")) continue;
+    const path = join(dir, name);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(await readFile(path, "utf8")) as unknown;
+    } catch (err) {
+      const reason =
+        err instanceof SyntaxError ? `malformed JSON (${err.message})` : (err as Error).message;
+      errors.push(`${path}: ${reason}`);
+      continue;
+    }
+    const validated = evalFileSchema.safeParse(parsed);
+    if (!validated.success) {
+      const issues = validated.error.issues
+        .map((i) => `${i.path.join(".") || "<root>"}: ${i.message}`)
+        .join("; ");
+      errors.push(`${path}: invalid eval questions (${issues})`);
+      continue;
+    }
+    questions.push(...(Array.isArray(validated.data) ? validated.data : validated.data.questions));
+  }
+  return { questions, errors };
 }
 
 function normalizePath(p: string): string {
@@ -111,7 +163,7 @@ async function evaluateQuestion(
     topFiles: [],
   };
   try {
-    const project = await requireProject(q.projectSlug);
+    const project = await requireProjectByIdOrSlug(q.projectSlug);
     const search = await searchProject(project.id, q.query, { mode: q.mode, limit: cliLimit });
     const paths = search.items.map((i) => i.path);
     const symbols = search.items.map((i) => i.symbol);
@@ -155,10 +207,14 @@ function mean(values: number[]): number {
 function aggregateResults(results: QuestionResult[]): Aggregate {
   const ran = results.filter((r) => !r.error);
   const completed = ran.filter((r) => Object.keys(r.recallFiles).length > 0);
-  const file5 = completed.map((r) => r.recallFiles[5]!).filter((v) => v !== undefined);
-  const file10 = completed.map((r) => r.recallFiles[10]!).filter((v) => v !== undefined);
-  const sym5 = completed.map((r) => r.recallSymbols[5]!).filter((v) => v !== undefined);
-  const sym10 = completed.map((r) => r.recallSymbols[10]!).filter((v) => v !== undefined);
+  // Questions with no expected files score a vacuous 1 from recallAt; they
+  // must not inflate the file-recall aggregate (likewise for symbols).
+  const fileCompleted = completed.filter((r) => r.expectedFiles.length > 0);
+  const symbolCompleted = completed.filter((r) => r.expectedSymbols.length > 0);
+  const file5 = fileCompleted.map((r) => r.recallFiles[5]).filter((v) => v !== undefined);
+  const file10 = fileCompleted.map((r) => r.recallFiles[10]).filter((v) => v !== undefined);
+  const sym5 = symbolCompleted.map((r) => r.recallSymbols[5]).filter((v) => v !== undefined);
+  const sym10 = symbolCompleted.map((r) => r.recallSymbols[10]).filter((v) => v !== undefined);
   const ctx = completed.map((r) => r.contextHitRate).filter((v) => v !== null) as number[];
   return {
     questions: results.length,
@@ -224,17 +280,17 @@ function printReport(results: QuestionResult[], agg: Aggregate, floor: number): 
   console.log(`questions: ${agg.questions}  failed: ${agg.failed}  recall@10 floor: ${floor}`);
 }
 
-async function main(): Promise<void> {
-  const args = parseArgs(process.argv.slice(2));
-  const all = await loadQuestions(EVALS_DIR);
+async function run(args: CliArgs): Promise<number> {
+  const { questions: all, errors: loadErrors } = await loadQuestions(args.dir);
+  for (const error of loadErrors) console.error(error);
   const questions = args.project
     ? all.filter((q) => q.projectSlug === args.project)
     : all;
   if (questions.length === 0) {
-    const message = `No questions found in ${EVALS_DIR}${args.project ? ` for project "${args.project}"` : ""}`;
-    if (args.json) console.log(JSON.stringify({ error: message }, null, 2));
+    const message = `No questions found in ${args.dir}${args.project ? ` for project "${args.project}"` : ""}`;
+    if (args.json) console.log(JSON.stringify({ error: message, errors: loadErrors }, null, 2));
     else console.error(message);
-    process.exit(1);
+    return 1;
   }
 
   const results: QuestionResult[] = [];
@@ -258,7 +314,38 @@ async function main(): Promise<void> {
   if (failed) {
     console.error(`${agg.failed} question(s) could not run (project missing or dependency down?)`);
   }
-  if (belowFloor || failed) process.exit(1);
+  if (loadErrors.length > 0) {
+    console.error(`${loadErrors.length} eval file(s) could not be loaded`);
+  }
+  return belowFloor || failed || loadErrors.length > 0 ? 1 : 0;
+}
+
+async function main(): Promise<void> {
+  let exitCode = 1;
+  try {
+    exitCode = await run(parseArgs(process.argv.slice(2)));
+  } catch (err) {
+    console.error(`Eval harness failed: ${(err as Error).message}`);
+    exitCode = 1;
+  } finally {
+    // Search opens the queue lazily in some paths; close it (bounded, so a
+    // dead Redis cannot hang the harness) and always drop the Prisma pool,
+    // otherwise the process would linger on open connections.
+    try {
+      await Promise.race([
+        jobQueue().close(),
+        new Promise((resolve) => setTimeout(resolve, 2000)),
+      ]);
+    } catch {
+      // Queue was never opened or Redis is unreachable; exiting regardless.
+    }
+    try {
+      await prisma().$disconnect();
+    } catch {
+      // Nothing to disconnect.
+    }
+  }
+  process.exit(exitCode);
 }
 
 void main();

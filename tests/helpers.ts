@@ -1,12 +1,18 @@
-import { appendFile, cp, mkdir, rm } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { appendFile, cp, mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
 
-export const REPO_SOURCE = resolve("data/test-repos/rt-test-repo");
-export const TMP_REPOS_DIR = resolve("data/tmp-test-repos");
+/** Tracked fixture repository (plain files, not a nested git repo). */
+export const REPO_SOURCE = join(
+  dirname(fileURLToPath(import.meta.url)),
+  "fixtures",
+  "rt-test-repo",
+);
 
 /** Random hex suffix, short enough to stay inside a 60-char slug. */
 export function randomSuffix(): string {
@@ -17,20 +23,28 @@ export function testSlug(prefix: string): string {
   return `${prefix}-${randomSuffix()}`;
 }
 
-/** Copies the fixture repo to a throwaway location; returns the copy path. */
+/**
+ * Copies the fixture repo into an OS temp dir, initialises it as a git
+ * repository on `main`, and makes an initial commit. Returns the copy path;
+ * callers remove it in `afterAll`.
+ */
 export async function makeTempRepoCopy(): Promise<string> {
-  await mkdir(TMP_REPOS_DIR, { recursive: true });
-  const dir = join(TMP_REPOS_DIR, `rt-${randomSuffix()}`);
-  await cp(REPO_SOURCE, dir, { recursive: true });
+  const dir = await mkdtemp(join(tmpdir(), "repotrace-test-repo-"));
+  for (const entry of await readdir(REPO_SOURCE)) {
+    await cp(join(REPO_SOURCE, entry), join(dir, entry), { recursive: true });
+  }
+  await exec("git", ["-C", dir, "init", "-b", "main", "--quiet"]);
   await exec("git", ["-C", dir, "config", "user.email", "test@repotrace.local"]);
   await exec("git", ["-C", dir, "config", "user.name", "Repotrace Test"]);
+  await exec("git", ["-C", dir, "add", "-A"]);
+  await exec("git", ["-C", dir, "commit", "--quiet", "-m", "initial fixture commit"]);
   return dir;
 }
 
 /** Commits the current working-tree state of a temp repo. */
 export async function gitCommit(dir: string, message: string): Promise<void> {
   await exec("git", ["-C", dir, "add", "-A"]);
-  await exec("git", ["-C", dir, "commit", "-m", message]);
+  await exec("git", ["-C", dir, "commit", "--quiet", "-m", message]);
 }
 
 export async function appendLine(path: string, text: string): Promise<void> {
@@ -72,16 +86,17 @@ export async function requireInfra(needs: ("db" | "qdrant" | "redis" | "embeddin
       try {
         await client.ping();
       } finally {
-        client.quit();
+        await client.quit().catch(() => undefined);
       }
     });
   }
   if (needs.includes("embeddings")) {
-    await check("mock embeddings (:11435)", async () => {
-      const res = await fetch("http://localhost:11435/embeddings", {
+    await check("mock embeddings", async () => {
+      const base = (process.env.EMBEDDING_API_URL ?? "http://127.0.0.1:11435").replace(/\/+$/, "");
+      const res = await fetch(`${base}/embeddings`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ model: "mock-embed-64", input: ["ping"] }),
+        body: JSON.stringify({ model: process.env.EMBEDDING_MODEL ?? "mock-embed-64", input: ["ping"] }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
     });
@@ -100,16 +115,51 @@ export async function createProjectRow(name: string, repoUrl: string) {
   return createProject({ name, repoUrl, defaultBranch: "main" });
 }
 
-/** Removes every row, vector and workspace a test project created. */
+export async function createProjectDirect(input: {
+  name: string;
+  repoUrl: string;
+  defaultBranch?: string;
+  embedding?: {
+    provider?: string;
+    apiUrl?: string;
+    apiKey?: string;
+    model?: string;
+    dimensions?: number;
+    batchSize?: number;
+  };
+}) {
+  const { createProject } = await import("@/lib/projects/service");
+  return createProject(input);
+}
+
+/** Polls `predicate` until it holds or the timeout elapses (worker/job tests). */
+export async function waitUntil(
+  predicate: () => Promise<boolean>,
+  opts: { timeoutMs?: number; intervalMs?: number; label?: string } = {},
+): Promise<void> {
+  const timeoutMs = opts.timeoutMs ?? 90_000;
+  const intervalMs = opts.intervalMs ?? 250;
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await predicate()) return;
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out after ${timeoutMs}ms waiting for ${opts.label ?? "condition"}`);
+    }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+}
+
+/** Removes every row, vector and workspace a test project created. Tolerant of already-deleted projects. */
 export async function cleanupProject(projectId: string): Promise<void> {
   const { prisma } = await import("@/lib/prisma");
   const { deleteProjectVectors } = await import("@/lib/qdrant");
   const { removeWorkspace, workspaceRoot } = await import("@/lib/git/workspace");
   const db = prisma();
-  await db.metricEvent.deleteMany({ where: { projectId } });
-  await deleteProjectVectors(projectId);
-  await removeWorkspace(projectId);
+  await db.metricEvent.deleteMany({ where: { projectId } }).catch(() => undefined);
+  await db.webhookDelivery.deleteMany({ where: { projectId } }).catch(() => undefined);
+  await deleteProjectVectors(projectId).catch(() => undefined);
+  await removeWorkspace(projectId).catch(() => undefined);
   // removeWorkspace only clears the repo subdir; drop the empty parent too.
   await rm(join(workspaceRoot(), projectId), { recursive: true, force: true });
-  await db.project.delete({ where: { id: projectId } });
+  await db.project.deleteMany({ where: { id: projectId } });
 }

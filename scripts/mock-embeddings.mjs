@@ -45,8 +45,19 @@ const server = createServer((req, res) => {
     return res.end(JSON.stringify({ error: "not found" }));
   }
   let body = "";
-  req.on("data", (c) => (body += c));
+  let oversized = false;
+  req.on("data", (c) => {
+    // Bound buffering: this server listens on all interfaces for convenience,
+    // so a stray huge POST must not grow memory without limit. 64 MiB is far
+    // above the largest legitimate batch (512 texts x 24k chars).
+    if (body.length + c.length > 64 * 1024 * 1024) oversized = true;
+    else if (!oversized) body += c;
+  });
   req.on("end", () => {
+    if (oversized) {
+      res.writeHead(413, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ error: "request too large" }));
+    }
     let payload;
     try {
       payload = JSON.parse(body);

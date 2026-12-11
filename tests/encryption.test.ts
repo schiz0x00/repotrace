@@ -1,51 +1,28 @@
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { decryptSecret, encryptSecret } from "@/lib/encryption";
+import { afterEach, describe, expect, it } from "vitest";
+import { decryptSecret, encryptSecret, encryptionConfigured } from "@/lib/encryption";
+import { resetEnvCache } from "@/lib/env";
+import { AppError } from "@/lib/errors";
 
-const ALGO = "aes-256-gcm";
-const IV_LEN = 12;
-const TAG_LEN = 16;
+const VALID_KEY = Buffer.alloc(32, 0x6b).toString("base64");
 
-function decryptWithKey(encoded: string, key: Buffer): string {
-  const raw = Buffer.from(encoded, "base64");
-  const iv = raw.subarray(0, IV_LEN);
-  const tag = raw.subarray(raw.length - TAG_LEN);
-  const ct = raw.subarray(IV_LEN, raw.length - TAG_LEN);
-  const decipher = createDecipheriv(ALGO, key, iv);
-  decipher.setAuthTag(tag);
-  const out = decipher.update(ct);
-  return Buffer.concat([out, decipher.final()]).toString("utf8");
+function setKey(value: string): void {
+  process.env.REPO_CREDENTIALS_KEY = value;
+  resetEnvCache();
 }
 
-describe("key format handling", () => {
-  afterEach(() => {
-    vi.resetModules();
-  });
-
-  it("rejects a key that does not decode to exactly 32 bytes", async () => {
-    const previous = process.env.REPO_CREDENTIALS_KEY;
-    process.env.REPO_CREDENTIALS_KEY = "c2hvcnRy";
-    vi.resetModules();
-    const fresh = await import("@/lib/encryption");
-    expect(() => fresh.encryptSecret("x")).toThrowError(/exactly 32 bytes/);
-    process.env.REPO_CREDENTIALS_KEY = previous;
-  });
-
-  it("rejects a missing key with a clear error", async () => {
-    const previous = process.env.REPO_CREDENTIALS_KEY;
-    process.env.REPO_CREDENTIALS_KEY = "";
-    vi.resetModules();
-    const fresh = await import("@/lib/encryption");
-    expect(() => fresh.encryptSecret("x")).toThrowError(/REPO_CREDENTIALS_KEY/);
-    process.env.REPO_CREDENTIALS_KEY = previous;
-  });
+afterEach(() => {
+  setKey(VALID_KEY);
 });
 
-describe("encryptSecret", () => {
+describe("encryptSecret / decryptSecret", () => {
   it("round-trips a secret", () => {
     const secret = "ghp_token_1234567890abcdef";
-    const encoded = encryptSecret(secret);
-    expect(decryptSecret(encoded)).toBe(secret);
+    expect(decryptSecret(encryptSecret(secret))).toBe(secret);
+  });
+
+  it("round-trips unicode and empty plaintexts", () => {
+    expect(decryptSecret(encryptSecret("héllo→世界"))).toBe("héllo→世界");
+    expect(decryptSecret(encryptSecret(""))).toBe("");
   });
 
   it("does not store the plaintext", () => {
@@ -58,28 +35,52 @@ describe("encryptSecret", () => {
     const a = encryptSecret("same-input");
     const b = encryptSecret("same-input");
     expect(a).not.toBe(b);
+    expect(decryptSecret(a)).toBe("same-input");
+    expect(decryptSecret(b)).toBe("same-input");
   });
 
-  it("fails to decrypt with a different key (GCM auth tag)", () => {
-    const keyA = randomBytes(32);
-    const keyB = randomBytes(32);
-    const iv = randomBytes(IV_LEN);
-    const cipher = createCipheriv(ALGO, keyA, iv);
-    const ct = cipher.update("payload");
-    cipher.final();
-    const encoded = Buffer.concat([iv, ct, cipher.getAuthTag()]).toString("base64");
-
-    expect(decryptWithKey(encoded, keyA)).toBe("payload");
-    expect(() => decryptWithKey(encoded, keyB)).toThrow();
+  it("detects tampering with a ciphertext byte", () => {
+    const raw = Buffer.from(encryptSecret("tamper-me"));
+    raw[12] ^= 0xff; // first ciphertext byte, just after the 12-byte IV
+    expect(() => decryptSecret(raw.toString("base64"))).toThrow();
   });
 
-  it("produces a value the deployed decrypt path can read", () => {
-    const key = randomBytes(32);
-    const iv = randomBytes(IV_LEN);
-    const cipher = createCipheriv(ALGO, key, iv);
-    const ct = cipher.update("hello");
-    cipher.final();
-    const encoded = Buffer.concat([iv, ct, cipher.getAuthTag()]).toString("base64");
-    expect(decryptWithKey(encoded, key)).toBe("hello");
+  it("detects tampering with the auth tag", () => {
+    const raw = Buffer.from(encryptSecret("tamper-me"));
+    raw[raw.length - 1] ^= 0xff;
+    expect(() => decryptSecret(raw.toString("base64"))).toThrow();
+  });
+
+  it("rejects malformed input instead of returning garbage", () => {
+    expect(() => decryptSecret("")).toThrowError(/malformed/);
+    expect(() => decryptSecret(Buffer.from("hello").toString("base64"))).toThrowError(/malformed/);
+    expect(() => decryptSecret("not base64 at all!!!")).toThrow();
+  });
+});
+
+describe("key configuration", () => {
+  it("reports configured when a valid key is present", () => {
+    setKey(VALID_KEY);
+    expect(encryptionConfigured()).toBe(true);
+    expect(decryptSecret(encryptSecret("x"))).toBe("x");
+  });
+
+  it("throws a 503 encryption_not_configured when the key is missing", () => {
+    setKey("");
+    expect(encryptionConfigured()).toBe(false);
+    let thrown: unknown;
+    try {
+      encryptSecret("x");
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(AppError);
+    expect((thrown as AppError).status).toBe(503);
+    expect((thrown as AppError).code).toBe("encryption_not_configured");
+  });
+
+  it("rejects a wrong-length key at env validation", () => {
+    setKey(Buffer.from("short").toString("base64"));
+    expect(() => encryptSecret("x")).toThrowError(/REPO_CREDENTIALS_KEY.*32-byte/);
   });
 });

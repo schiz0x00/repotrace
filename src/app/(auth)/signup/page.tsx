@@ -2,8 +2,9 @@
 
 import * as React from "react"
 import Link from "next/link"
-import { useRouter } from "next/navigation"
-import { authClient, errorMessage } from "@/components/dashboard/auth-client"
+import { Suspense } from "react"
+import { useRouter, useSearchParams } from "next/navigation"
+import { authClient, errorMessage, safeNextPath } from "@/components/dashboard/auth-client"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -18,28 +19,52 @@ import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Loader2Icon } from "lucide-react"
 
 export default function SignupPage() {
+  return (
+    <Suspense fallback={null}>
+      <SignupForm />
+    </Suspense>
+  )
+}
+
+function SignupForm() {
   const router = useRouter()
+  const searchParams = useSearchParams()
+  const next = safeNextPath(searchParams.get("next"))
   const [name, setName] = React.useState("")
   const [email, setEmail] = React.useState("")
   const [password, setPassword] = React.useState("")
   const [pending, setPending] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
 
+  // Ref guard alongside `pending` state, so rapid repeats before a
+  // re-render cannot submit twice (same pattern as the project forms).
+  const submitInFlight = React.useRef(false)
+
   const onSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (pending || submitInFlight.current) return
+    submitInFlight.current = true
     setPending(true)
     setError(null)
-    const { error } = await authClient().signUp.email({ name, email, password })
-    if (error) {
-      setError(errorMessage(error))
+    try {
+      const { error } = await authClient().signUp.email({ name, email, password })
+      if (error) {
+        setError(errorMessage(error))
+        setPending(false)
+        submitInFlight.current = false
+        return
+      }
+    } catch (err) {
+      setError(errorMessage(err))
       setPending(false)
+      submitInFlight.current = false
       return
     }
-    router.push("/")
+    router.push(next)
   }
 
   return (
-    <form onSubmit={onSubmit} className="gap-1.5! flex-col!">
+    <form onSubmit={onSubmit} className="flex gap-1.5! flex-col!">
       <CardHeader>
         <CardTitle>Create your account</CardTitle>
         <CardDescription>Set up a self-hosted Repotrace instance for your repositories.</CardDescription>
@@ -92,7 +117,7 @@ export default function SignupPage() {
       </CardFooter>
       <div className="px-4! py-2! text-sm text-muted-foreground">
         Already have an account?{" "}
-        <Link href="/login" className="text-foreground hover:underline">
+        <Link href={next === "/" ? "/login" : `/login?next=${encodeURIComponent(next)}`} className="text-foreground hover:underline">
           Sign in
         </Link>
       </div>

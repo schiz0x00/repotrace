@@ -30,7 +30,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Progress, ProgressValue } from "@/components/ui/progress"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { JobsTable, jobTypeLabel } from "@/components/dashboard/jobs-table"
-import { deleteProject, postAction } from "@/components/dashboard/project-actions"
+import { deleteProject, getJson, postAction } from "@/components/dashboard/project-actions"
 import {
   FileCode2Icon,
   BracesIcon,
@@ -48,17 +48,8 @@ import {
   CircleAlertIcon,
   RotateCcwIcon,
 } from "lucide-react"
-import type { FileDto, IndexStatus, JobDto, ProjectStats, SymbolDto, WebhookInfo } from "@/components/dashboard/types"
-import { formatBytes, formatNumber, formatRelative } from "@/components/dashboard/types"
-
-async function getJson<T>(path: string): Promise<T> {
-  const res = await fetch(path)
-  if (!res.ok) {
-    const json = await res.json().catch(() => null)
-    throw new Error((json as { error?: { message?: string } })?.error?.message ?? `Request failed (${res.status})`)
-  }
-  return res.json() as Promise<T>
-}
+import type { FileDto, IndexStatus, JobDto, ProjectEmbedding, ProjectStats, SearchResponse, SymbolDto, WebhookInfo } from "@/components/dashboard/types"
+import { formatBytes, formatNumber, formatRelative, jobResultSummary } from "@/components/dashboard/types"
 
 function PanelCard({ title, description, action, children }: { title: string; description?: string; action?: React.ReactNode; children: React.ReactNode }) {
   return (
@@ -88,7 +79,7 @@ const FILE_STATUS_VARIANT: Record<string, "default" | "secondary" | "outline" | 
   removed: "secondary",
 }
 
-const SYMBOL_KINDS = ["class", "function", "method", "variable", "constant", "interface", "struct", "enum", "type", "module", "namespace", "property", "field", "parameter", "import", "export"]
+const SYMBOL_KINDS = ["function", "method", "class", "interface", "type", "enum", "constant", "module", "section"]
 
 
 function OverviewTab({ stats, indexStatus, recentJobs }: { stats: ProjectStats; indexStatus: IndexStatus; recentJobs: JobDto[] }) {
@@ -96,7 +87,7 @@ function OverviewTab({ stats, indexStatus, recentJobs }: { stats: ProjectStats; 
     { icon: <FileCode2Icon />, label: "Files", value: formatNumber(stats.files) },
     { icon: <BracesIcon />, label: "Symbols", value: formatNumber(stats.symbols) },
     { icon: <BoxesIcon />, label: "Chunks", value: formatNumber(stats.chunks) },
-    { icon: <BoxesIcon />, label: "Vectors", value: indexStatus.vectors >= 0 ? formatNumber(indexStatus.vectors) : "n/a" },
+    { icon: <BoxesIcon />, label: "Vectors", value: indexStatus.vectors === null ? "unavailable" : formatNumber(indexStatus.vectors) },
     { icon: <GitCommitHorizontalIcon />, label: "Commits", value: formatNumber(stats.commits) },
   ]
   return (
@@ -129,7 +120,18 @@ function OverviewTab({ stats, indexStatus, recentJobs }: { stats: ProjectStats; 
         <Alert variant="destructive">
           <TriangleAlertIcon />
           <AlertTitle>{stats.failedFiles} file{stats.failedFiles === 1 ? "" : "s"} failed to index</AlertTitle>
-          <AlertDescription>Check the Files tab for details and reindex when fixed.</AlertDescription>
+          <AlertDescription>
+            <div>Check the Files tab for details and reindex when fixed.</div>
+            {(stats.failedFileSamples ?? []).slice(0, 5).map((sample) => (
+              <div key={sample.path} className="mt-1">
+                <span className="font-mono">{sample.path}</span>
+                {sample.error ? ` — ${sample.error}` : ""}
+              </div>
+            ))}
+            {stats.failedFiles > Math.min(5, (stats.failedFileSamples ?? []).length) && (
+              <div className="mt-1">and {stats.failedFiles - Math.min(5, (stats.failedFileSamples ?? []).length)} more…</div>
+            )}
+          </AlertDescription>
         </Alert>
       )}
       <PanelCard title="Recent jobs">
@@ -144,46 +146,77 @@ function OverviewTab({ stats, indexStatus, recentJobs }: { stats: ProjectStats; 
 }
 
 
+const FILES_PAGE_SIZE = 100
+
 function FilesTab({ slug }: { slug: string }) {
   const [query, setQuery] = React.useState("")
   const [files, setFiles] = React.useState<FileDto[]>([])
   const [total, setTotal] = React.useState(0)
+  const [page, setPage] = React.useState(1)
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState<string | null>(null)
+  // Sequence guard: the effect (per keystroke) and refresh (submit/page
+  // turns) race each other; only the latest request may apply its result.
+  const runId = React.useRef(0)
+  const totalPages = Math.max(1, Math.ceil(total / FILES_PAGE_SIZE))
 
-const load = React.useCallback(
-    async (page = 1) => {
-      try {
-        const params = new URLSearchParams({ page: String(page), pageSize: "100" })
-        if (query) params.set("path", query)
-        const data = await getJson<{ files: FileDto[]; total: number }>(`/api/v1/projects/${slug}/files?${params}`)
-        setFiles(data.files)
-        setTotal(data.total)
-        setError(null)
-      } finally {
-        setLoading(false)
-      }
+  const fetchFiles = React.useCallback(
+    (pageToLoad = 1) => {
+      const params = new URLSearchParams({ page: String(pageToLoad), pageSize: String(FILES_PAGE_SIZE) })
+      if (query) params.set("path", query)
+      return getJson<{ files: FileDto[]; total: number; page?: number; pageSize?: number }>(`/api/v1/projects/${slug}/files?${params}`)
     },
     [slug, query],
   )
 
   const refresh = React.useCallback(
-    (page = 1) => {
+    (pageToLoad = 1) => {
+      const id = ++runId.current
       setLoading(true)
-      setError(null)
-      return load(page).catch((err: Error) => setError(err.message))
+      fetchFiles(pageToLoad)
+        .then((data) => {
+          if (runId.current !== id) return
+          setFiles(data.files)
+          setTotal(data.total)
+          setPage(data.page ?? pageToLoad)
+          setError(null)
+        })
+        .catch((err: Error) => {
+          if (runId.current === id) setError(err.message)
+        })
+        .finally(() => {
+          if (runId.current === id) setLoading(false)
+        })
     },
-    [load],
+    [fetchFiles],
   )
 
   React.useEffect(() => {
-    void load(1)
-  }, [load])
+    let cancelled = false
+    const id = ++runId.current
+    fetchFiles(1)
+      .then((data) => {
+        if (cancelled || runId.current !== id) return
+        setFiles(data.files)
+        setTotal(data.total)
+        setPage(data.page ?? 1)
+        setError(null)
+      })
+      .catch((err: Error) => {
+        if (!cancelled && runId.current === id) setError(err.message)
+      })
+      .finally(() => {
+        if (!cancelled && runId.current === id) setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [fetchFiles])
 
   return (
     <PanelCard
       title="Files"
-      description={`${total} file${total === 1 ? "" : "s"} (showing up to 100)`}
+      description={`${total} file${total === 1 ? "" : "s"}`}
       action={
         <form
           onSubmit={(event) => {
@@ -193,6 +226,7 @@ const load = React.useCallback(
         >
           <Input
             placeholder="Filter by path…"
+            aria-label="Filter files by path"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             className="w-56!"
@@ -230,7 +264,7 @@ const load = React.useCallback(
                 <TableCell>
                   {file.error ? (
                     <Tooltip>
-                      <TooltipTrigger render={<span className="inline-flex items-center gap-1 font-mono text-xs"><CircleAlertIcon className="size-3.5 text-destructive" />{file.path}</span>} />
+                      <TooltipTrigger render={<span className="inline-flex items-center gap-1 font-mono text-xs"><CircleAlertIcon className={file.status === "failed" ? "size-3.5 text-destructive" : "size-3.5 text-muted-foreground"} />{file.path}</span>} />
                       <TooltipContent className="max-w-xs">{file.error}</TooltipContent>
                     </Tooltip>
                   ) : (
@@ -249,6 +283,31 @@ const load = React.useCallback(
           </TableBody>
         </Table>
       )}
+      {files.length > 0 && (
+        <div className="flex items-center justify-between px-3! py-2!">
+          <span className="text-xs text-muted-foreground">
+            Page {page} of {totalPages}
+          </span>
+          <div className="flex gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={loading || page <= 1}
+              onClick={() => void refresh(page - 1)}
+            >
+              Previous
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={loading || page >= totalPages}
+              onClick={() => void refresh(page + 1)}
+            >
+              Next
+            </Button>
+          </div>
+        </div>
+      )}
     </PanelCard>
   )
 }
@@ -261,28 +320,53 @@ function SymbolsTab({ slug }: { slug: string }) {
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState<string | null>(null)
 
-  const load = React.useCallback(async () => {
-      try {
-        const params = new URLSearchParams({ limit: "200" })
-        if (query) params.set("q", query)
-        if (kind) params.set("kind", kind)
-        const data = await getJson<{ symbols: SymbolDto[] }>(`/api/v1/projects/${slug}/symbols?${params}`)
-        setSymbols(data.symbols)
-        setError(null)
-      } finally {
-        setLoading(false)
-      }
-    }, [slug, query, kind])
+  // Same sequence guard as FilesTab: the per-keystroke effect and the
+  // submit-triggered refresh must not let an older response win.
+  const runId = React.useRef(0)
+
+  const fetchSymbols = React.useCallback(() => {
+    const params = new URLSearchParams({ limit: "200" })
+    if (query) params.set("q", query)
+    if (kind) params.set("kind", kind)
+    return getJson<{ symbols: SymbolDto[] }>(`/api/v1/projects/${slug}/symbols?${params}`)
+  }, [slug, query, kind])
 
   const refresh = React.useCallback(() => {
+    const id = ++runId.current
     setLoading(true)
-    setError(null)
-    return load().catch((err: Error) => setError(err.message))
-  }, [load])
+    fetchSymbols()
+      .then((data) => {
+        if (runId.current !== id) return
+        setSymbols(data.symbols)
+        setError(null)
+      })
+      .catch((err: Error) => {
+        if (runId.current === id) setError(err.message)
+      })
+      .finally(() => {
+        if (runId.current === id) setLoading(false)
+      })
+  }, [fetchSymbols])
 
   React.useEffect(() => {
-    void load()
-  }, [load])
+    let cancelled = false
+    const id = ++runId.current
+    fetchSymbols()
+      .then((data) => {
+        if (cancelled || runId.current !== id) return
+        setSymbols(data.symbols)
+        setError(null)
+      })
+      .catch((err: Error) => {
+        if (!cancelled && runId.current === id) setError(err.message)
+      })
+      .finally(() => {
+        if (!cancelled && runId.current === id) setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [fetchSymbols])
 
   return (
     <PanelCard
@@ -298,6 +382,7 @@ function SymbolsTab({ slug }: { slug: string }) {
         >
           <Input
             placeholder="Filter by name…"
+            aria-label="Filter symbols by name"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             className="w-44!"
@@ -306,10 +391,9 @@ function SymbolsTab({ slug }: { slug: string }) {
             value={kind || null}
             onValueChange={(value) => {
               setKind(value ?? "")
-              void refresh()
             }}
           >
-            <SelectTrigger className="w-32!">
+            <SelectTrigger className="w-32!" aria-label="Symbol kind">
               <SelectValue placeholder="Any kind" />
             </SelectTrigger>
             <SelectContent>
@@ -374,40 +458,33 @@ const SEARCH_MODES = [
   { value: "symbol", label: "Symbol" },
 ]
 
-interface SearchResultItem {
-  path: string
-  language: string
-  symbol: string | null
-  symbolKind: string | null
-  startLine: number
-  endLine: number
-  content: string
-  chunkType: string
-  hybridScore: number
-  provenance: string[]
-}
-
 function SearchTab({ slug }: { slug: string }) {
   const [query, setQuery] = React.useState("")
   const [mode, setMode] = React.useState("hybrid")
-  const [items, setItems] = React.useState<SearchResultItem[]>([])
+  const [items, setItems] = React.useState<SearchResponse["items"]>([])
+  const [warnings, setWarnings] = React.useState<string[]>([])
   const [tookMs, setTookMs] = React.useState<number | null>(null)
   const [loading, setLoading] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
+  const runId = React.useRef(0)
 
   const run = async (q: string) => {
     if (!q.trim()) return
+    const id = ++runId.current
     setLoading(true)
     setError(null)
+    setWarnings([])
     try {
       const params = new URLSearchParams({ q, mode })
-      const data = await getJson<{ items: SearchResultItem[]; tookMs: number }>(`/api/v1/projects/${slug}/search?${params}`)
+      const data = await getJson<SearchResponse>(`/api/v1/projects/${slug}/search?${params}`)
+      if (runId.current !== id) return
       setItems(data.items)
+      setWarnings(data.warnings)
       setTookMs(data.tookMs)
     } catch (err) {
-      setError((err as Error).message)
+      if (runId.current === id) setError((err as Error).message)
     } finally {
-      setLoading(false)
+      if (runId.current === id) setLoading(false)
     }
   }
 
@@ -422,12 +499,13 @@ function SearchTab({ slug }: { slug: string }) {
       >
         <Input
           placeholder="Search code, docs, tests…"
+          aria-label="Search query"
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           className="w-full max-w-96!"
         />
         <Select value={mode} onValueChange={(value) => setMode(value ?? "hybrid")}>
-          <SelectTrigger className="w-28!">
+          <SelectTrigger className="w-28!" aria-label="Search mode">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -448,6 +526,15 @@ function SearchTab({ slug }: { slug: string }) {
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
+      {warnings.length > 0 && (
+        <Alert className="mx-3!">
+          <AlertDescription>
+            {warnings.map((warning) => (
+              <div key={warning}>{warning}</div>
+            ))}
+          </AlertDescription>
+        </Alert>
+      )}
       {tookMs !== null && (
         <div className="py-2! text-xs text-muted-foreground">
           {items.length} result{items.length === 1 ? "" : "s"} in {tookMs}ms
@@ -458,7 +545,7 @@ function SearchTab({ slug }: { slug: string }) {
       ) : (
         <div className="flex flex-col gap-2 py-2!">
           {items.map((item) => (
-            <Card key={`${item.path}:${item.startLine}`} size="sm">
+            <Card key={`${item.chunkId ?? ""}:${item.path}:${item.startLine}-${item.endLine}:${item.symbol ?? ""}`} size="sm">
               <CardContent className="flex flex-col gap-1.5!">
                 <div className="flex flex-wrap items-center gap-1.5 text-xs">
                   <span className="font-mono">{item.path}</span>
@@ -496,21 +583,57 @@ function SearchTab({ slug }: { slug: string }) {
 function JobsTab({ slug }: { slug: string }) {
   const [jobs, setJobs] = React.useState<JobDto[]>([])
   const [loading, setLoading] = React.useState(true)
+  const [error, setError] = React.useState<string | null>(null)
 
-  const load = React.useCallback(async () => {
-    try {
-      const data = await getJson<{ jobs: JobDto[] }>(`/api/v1/jobs?project=${slug}&limit=50`)
-      setJobs(data.jobs)
-    } finally {
-      setLoading(false)
-    }
-  }, [slug])
+  const fetchJobs = React.useCallback(
+    () => getJson<{ jobs: JobDto[] }>(`/api/v1/jobs?project=${encodeURIComponent(slug)}&limit=50`),
+    [slug],
+  )
+  // Sequence guard (same pattern as the Jobs page): overlapping polls are
+  // allowed, but only the latest request may apply its result, so a reload
+  // right after cancel/retry cannot be overwritten by an earlier tick.
+  const runId = React.useRef(0)
+
+  function load() {
+    const id = ++runId.current
+    fetchJobs()
+      .then((data) => {
+        if (runId.current !== id) return
+        setJobs(data.jobs)
+        setError(null)
+      })
+      .catch((err: Error) => {
+        if (runId.current === id) setError(err.message)
+      })
+      .finally(() => {
+        if (runId.current === id) setLoading(false)
+      })
+  }
 
   React.useEffect(() => {
-    void load()
-    const interval = setInterval(() => void load(), 5000)
-    return () => clearInterval(interval)
-  }, [load])
+    let cancelled = false
+    const tick = () => {
+      const id = ++runId.current
+      fetchJobs()
+        .then((data) => {
+          if (cancelled || runId.current !== id) return
+          setJobs(data.jobs)
+          setError(null)
+        })
+        .catch((err: Error) => {
+          if (!cancelled && runId.current === id) setError(err.message)
+        })
+        .finally(() => {
+          if (!cancelled && runId.current === id) setLoading(false)
+        })
+    }
+    tick()
+    const interval = setInterval(tick, 5000)
+    return () => {
+      cancelled = true
+      clearInterval(interval)
+    }
+  }, [fetchJobs])
 
   const cancel = async (id: string) => {
     const result = await postAction(`/api/v1/jobs/${id}/cancel`)
@@ -528,13 +651,18 @@ function JobsTab({ slug }: { slug: string }) {
 
   return (
     <PanelCard title="Jobs" description="Polling every 5 seconds.">
-      {loading ? (
+      {error && (
+        <Alert variant="destructive" className="mx-3!">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+      {loading && jobs.length === 0 ? (
         <div className="flex items-center gap-2 py-8 text-muted-foreground">
           <Loader2Icon className="size-4 animate-spin" />
           <span className="text-sm">Loading jobs…</span>
         </div>
       ) : jobs.length === 0 ? (
-        <EmptyState icon={<CircleXIcon />}>No jobs for this project.</EmptyState>
+        !error && <EmptyState icon={<CircleXIcon />}>No jobs for this project.</EmptyState>
       ) : (
         <Table>
           <TableHeader>
@@ -549,7 +677,10 @@ function JobsTab({ slug }: { slug: string }) {
           <TableBody>
             {jobs.map((job) => (
               <TableRow key={job.id}>
-                <TableCell className="text-muted-foreground">{jobTypeLabel(job.type)}</TableCell>
+                <TableCell className="text-muted-foreground">
+                  {jobTypeLabel(job.type)}
+                  {jobResultSummary(job) && <div className="text-xs">{jobResultSummary(job)}</div>}
+                </TableCell>
                 <TableCell>
                   <Badge variant={job.status === "failed" ? "destructive" : job.status === "running" ? "default" : job.status === "queued" ? "secondary" : "outline"}>
                     {job.status}
@@ -570,12 +701,12 @@ function JobsTab({ slug }: { slug: string }) {
                 <TableCell className="text-muted-foreground">{formatRelative(job.startedAt ?? job.createdAt)}</TableCell>
                 <TableCell className="w-28 text-right">
                   {(job.status === "queued" || job.status === "running") && (
-                    <Button size="icon-sm" variant="ghost" onClick={() => void cancel(job.id)} title="Cancel">
+                    <Button size="icon-sm" variant="ghost" onClick={() => void cancel(job.id)} title="Cancel" aria-label="Cancel job">
                       <OctagonXIcon />
                     </Button>
                   )}
                   {(job.status === "failed" || job.status === "cancelled") && (
-                    <Button size="icon-sm" variant="ghost" onClick={() => void retry(job.id)} title="Retry">
+                    <Button size="icon-sm" variant="ghost" onClick={() => void retry(job.id)} title="Retry" aria-label="Retry job">
                       <RotateCcwIcon />
                     </Button>
                   )}
@@ -597,52 +728,86 @@ function SettingsTab({
   webhook,
 }: {
   slug: string
-  embedding: { provider: string | null; model: string | null; apiUrl: string | null; dimensions: number | null; batchSize: number | null }
+  embedding: ProjectEmbedding
   indexStatus: IndexStatus
   webhook: WebhookInfo
 }) {
   const router = useRouter()
   const [busy, setBusy] = React.useState(false)
+  const [deleting, setDeleting] = React.useState(false)
   const [showSecret, setShowSecret] = React.useState(false)
+  const [clearApiKey, setClearApiKey] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
 
   const saveEmbedding = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (busy) return
     const form = new FormData(event.currentTarget)
-    const embeddingBody: Record<string, string | number> = {}
-    const provider = (form.get("provider") as string | undefined)?.trim()
-    const apiUrl = (form.get("apiUrl") as string | undefined)?.trim()
-    const apiKey = (form.get("apiKey") as string | undefined)?.trim()
-    const model = (form.get("model") as string | undefined)?.trim()
-    const dimensions = (form.get("dimensions") as string | undefined)?.trim()
-    const batchSize = (form.get("batchSize") as string | undefined)?.trim()
-    if (provider) embeddingBody.provider = provider
-    if (apiUrl) embeddingBody.apiUrl = apiUrl
+    const text = (name: string) => {
+      const value = form.get(name)
+      return typeof value === "string" ? value.trim() : ""
+    }
+    const embeddingBody: Record<string, string | number | null> = {}
+    const changedText = (bodyKey: string, formKey: string, original: string | null) => {
+      const value = text(formKey)
+      if (value === (original ?? "")) return
+      embeddingBody[bodyKey] = value === "" ? null : value
+    }
+    changedText("provider", "provider", embedding.provider)
+    changedText("model", "model", embedding.model)
+    changedText("apiUrl", "apiUrl", embedding.apiUrl)
+    const changedNumber = (bodyKey: string, formKey: string, original: number | null) => {
+      const value = text(formKey)
+      if (value === (original === null ? "" : String(original))) return true
+      if (value === "") {
+        embeddingBody[bodyKey] = null
+        return true
+      }
+      const parsed = Number(value)
+      if (!Number.isInteger(parsed)) return false
+      embeddingBody[bodyKey] = parsed
+      return true
+    }
+    if (!changedNumber("dimensions", "dimensions", embedding.dimensions) || !changedNumber("batchSize", "batchSize", embedding.batchSize)) {
+      setError("Dimensions and batch size must be whole numbers.")
+      return
+    }
+    const apiKey = text("apiKey")
     if (apiKey) embeddingBody.apiKey = apiKey
-    if (model) embeddingBody.model = model
-    if (dimensions) embeddingBody.dimensions = Number(dimensions)
-    if (batchSize) embeddingBody.batchSize = Number(batchSize)
+    else if (clearApiKey && embedding.hasApiKey) embeddingBody.apiKey = null
+
+    if (Object.keys(embeddingBody).length === 0) {
+      toast("No changes to save.")
+      return
+    }
 
     setBusy(true)
     setError(null)
-    const res = await fetch(`/api/v1/projects/${slug}`, {
-      method: "PATCH",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ embedding: embeddingBody }),
-    })
-    if (!res.ok) {
-      const json = await res.json().catch(() => null)
-      setError((json as { error?: { message?: string } })?.error?.message ?? "Could not save settings.")
-    } else {
-      toast.success("Embedding settings saved.")
-      router.refresh()
+    try {
+      const res = await fetch(`/api/v1/projects/${slug}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ embedding: embeddingBody }),
+      })
+      if (!res.ok) {
+        const json = await res.json().catch(() => null)
+        setError((json as { error?: { message?: string } })?.error?.message ?? "Could not save settings.")
+      } else {
+        toast.success("Embedding settings saved.")
+        router.refresh()
+      }
+    } catch {
+      setError("Could not save settings. Please try again.")
     }
     setBusy(false)
   }
 
   const onDelete = async () => {
+    if (deleting) return
+    setDeleting(true)
     const result = await deleteProject(slug)
     if (!result.ok) {
+      setDeleting(false)
       toast.error(result.message ?? "Could not delete project.")
       return
     }
@@ -677,7 +842,13 @@ function SettingsTab({
             </div>
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="embedding-api-key">API key</Label>
-              <Input id="embedding-api-key" name="apiKey" type="password" autoComplete="off" placeholder="•••••••• (overrides stored key)" />
+              <Input id="embedding-api-key" name="apiKey" type="password" autoComplete="off" placeholder={embedding.hasApiKey ? "Stored key — leave blank to keep" : "No key stored"} />
+              {embedding.hasApiKey && (
+                <label className="flex items-center gap-2 text-sm text-muted-foreground">
+                  <input type="checkbox" checked={clearApiKey} onChange={(event) => setClearApiKey(event.target.checked)} />
+                  Clear the stored API key
+                </label>
+              )}
             </div>
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="embedding-dimensions">Dimensions</Label>
@@ -709,8 +880,9 @@ function SettingsTab({
               <Button
                 size="icon-sm"
                 variant="ghost"
-                onClick={() => void navigator.clipboard.writeText(webhook.url).then(() => toast.success("URL copied."))}
+                onClick={() => void navigator.clipboard.writeText(webhook.url).then(() => toast.success("URL copied.")).catch(() => toast.error("Could not copy."))}
                 title="Copy URL"
+                aria-label="Copy webhook URL"
               >
                 <CopyIcon />
               </Button>
@@ -726,18 +898,22 @@ function SettingsTab({
                 value={webhook.secret}
                 className="font-mono! text-xs!"
               />
-              <Button size="icon-sm" variant="ghost" onClick={() => setShowSecret(!showSecret)} title={showSecret ? "Hide secret" : "Reveal secret"}>
+              <Button size="icon-sm" variant="ghost" onClick={() => setShowSecret(!showSecret)} title={showSecret ? "Hide secret" : "Reveal secret"} aria-label={showSecret ? "Hide secret" : "Reveal secret"}>
                 {showSecret ? <EyeOffIcon /> : <EyeIcon />}
               </Button>
               <Button
                 size="icon-sm"
                 variant="ghost"
-                onClick={() => void navigator.clipboard.writeText(webhook.secret).then(() => toast.success("Secret copied."))}
+                onClick={() => void navigator.clipboard.writeText(webhook.secret).then(() => toast.success("Secret copied.")).catch(() => toast.error("Could not copy."))}
                 title="Copy secret"
+                aria-label="Copy webhook secret"
               >
                 <CopyIcon />
               </Button>
             </div>
+            <p className="text-xs text-muted-foreground">
+              Secret source: {webhook.secretSource === "environment" ? "server environment" : "this project"}
+            </p>
           </div>
         </div>
       </PanelCard>
@@ -762,7 +938,8 @@ function SettingsTab({
                 </DialogDescription>
               </DialogHeader>
               <DialogFooter showCloseButton>
-                <Button variant="destructive" onClick={() => void onDelete()}>
+                <Button variant="destructive" disabled={deleting} onClick={() => void onDelete()}>
+                  {deleting && <Loader2Icon className="size-4 animate-spin" />}
                   Delete project
                 </Button>
               </DialogFooter>
@@ -777,12 +954,14 @@ function SettingsTab({
 
 export function ProjectTabs({
   slug,
+  embedding,
   stats,
   indexStatus,
   recentJobs,
   webhook,
 }: {
   slug: string
+  embedding: ProjectEmbedding
   stats: ProjectStats
   indexStatus: IndexStatus
   recentJobs: JobDto[]
@@ -816,7 +995,7 @@ export function ProjectTabs({
       <TabsContent value="settings">
         <SettingsTab
           slug={slug}
-          embedding={{ provider: null, model: null, apiUrl: null, dimensions: null, batchSize: null }}
+          embedding={embedding}
           indexStatus={indexStatus}
           webhook={webhook}
         />

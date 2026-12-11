@@ -35,18 +35,32 @@ function ResetPasswordForm() {
   const [pending, setPending] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
 
+  // Ref guard alongside `pending` state, so rapid repeats before a
+  // re-render cannot submit twice (same pattern as the project forms).
+  const submitInFlight = React.useRef(false)
+
   const onSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (pending || submitInFlight.current) return
     if (password !== confirm) {
       setError("Passwords do not match.")
       return
     }
+    submitInFlight.current = true
     setPending(true)
     setError(null)
-    const { error } = await authClient().resetPassword({ newPassword: password, token })
-    if (error) {
-      setError(errorMessage(error))
+    try {
+      const { error } = await authClient().resetPassword({ newPassword: password, token })
+      if (error) {
+        setError(errorMessage(error))
+        setPending(false)
+        submitInFlight.current = false
+        return
+      }
+    } catch (err) {
+      setError(errorMessage(err))
       setPending(false)
+      submitInFlight.current = false
       return
     }
     router.push("/login")
@@ -54,7 +68,7 @@ function ResetPasswordForm() {
 
   if (!token) {
     return (
-      <div className="gap-1.5! flex-col!">
+      <div className="flex gap-1.5! flex-col!">
         <CardHeader>
           <CardTitle>Reset your password</CardTitle>
           <CardDescription>This link is missing its reset token.</CardDescription>
@@ -64,18 +78,16 @@ function ResetPasswordForm() {
           Use the link from the reset email, or request a new one.
         </CardContent>
         <CardFooter>
-          <Link href="/forgot-password" className="w-full">
-            <Button className="w-full" variant="outline">
-              Request a new link
-            </Button>
-          </Link>
+          <Button className="w-full" variant="outline" render={<Link href="/forgot-password" />}>
+            Request a new link
+          </Button>
         </CardFooter>
       </div>
     )
   }
 
   return (
-    <form onSubmit={onSubmit} className="gap-1.5! flex-col!">
+    <form onSubmit={onSubmit} className="flex gap-1.5! flex-col!">
       <CardHeader>
         <CardTitle>Set a new password</CardTitle>
         <CardDescription>Choose a strong password you don&apos;t use elsewhere.</CardDescription>

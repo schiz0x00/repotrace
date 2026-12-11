@@ -9,20 +9,34 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
-import { RefreshCwIcon, RotateCcwIcon, ChevronDownIcon, Loader2Icon, Trash2Icon } from "lucide-react"
+import { RefreshCwIcon, RotateCcwIcon, ChevronDownIcon, Loader2Icon } from "lucide-react"
 import type { ProjectDto } from "@/components/dashboard/types"
 
-export async function postAction(path: string, body?: Record<string, unknown>): Promise<{ ok: boolean; message?: string }> {
-  const res = await fetch(path, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body ?? {}),
-  })
+/** GET JSON from the API, throwing the server's error message on failure. */
+export async function getJson<T>(path: string): Promise<T> {
+  const res = await fetch(path)
   if (!res.ok) {
     const json = await res.json().catch(() => null)
-    return { ok: false, message: (json as { error?: { message?: string } })?.error?.message ?? "Request failed." }
+    throw new Error((json as { error?: { message?: string } })?.error?.message ?? `Request failed (${res.status})`)
   }
-  return { ok: true }
+  return res.json() as Promise<T>
+}
+
+export async function postAction(path: string, body?: Record<string, unknown>): Promise<{ ok: boolean; message?: string }> {
+  try {
+    const res = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body ?? {}),
+    })
+    if (!res.ok) {
+      const json = await res.json().catch(() => null)
+      return { ok: false, message: (json as { error?: { message?: string } })?.error?.message ?? "Request failed." }
+    }
+    return { ok: true }
+  } catch {
+    return { ok: false, message: "Request failed. Please try again." }
+  }
 }
 
 const REINDEX_OPTIONS = [
@@ -75,10 +89,14 @@ export function ProjectActions({ project }: { project: ProjectDto }) {
 }
 
 export async function deleteProject(slug: string): Promise<{ ok: boolean; message?: string }> {
-  const res = await fetch(`/api/v1/projects/${slug}`, { method: "DELETE" })
-  if (!res.ok) {
-    const json = await res.json().catch(() => null)
-    return { ok: false, message: (json as { error?: { message?: string } })?.error?.message ?? "Delete failed." }
+  try {
+    const res = await fetch(`/api/v1/projects/${slug}`, { method: "DELETE" })
+    if (!res.ok) {
+      const json = await res.json().catch(() => null)
+      return { ok: false, message: (json as { error?: { message?: string } })?.error?.message ?? "Delete failed." }
+    }
+    return { ok: true }
+  } catch {
+    return { ok: false, message: "Delete failed. Please try again." }
   }
-  return { ok: true }
 }

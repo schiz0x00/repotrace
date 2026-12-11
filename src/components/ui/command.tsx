@@ -28,7 +28,8 @@ function Command({
       // only a mount point, so keep it out of the document flow entirely.
       className={cn(
         "flex size-full flex-col overflow-hidden rounded-xl! bg-popover p-1 text-popover-foreground",
-        "hidden"
+        "hidden",
+        className
       )}
       {...props}
     />

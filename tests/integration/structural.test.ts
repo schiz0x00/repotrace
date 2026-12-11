@@ -66,7 +66,9 @@ describe.runIf(run)("structural + search", () => {
     const { searchSymbols } = await import("@/lib/search/structural");
     const hits = await searchSymbols(projectId, "Order", { limit: 20 });
     expect(hits.length).toBeGreaterThan(0);
-    for (const h of hits) expect(h.qualifiedName.startsWith("Order")).toBe(true);
+    // Prefix matches rank first, but the search also admits substring
+    // matches (e.g. notify_expired_orders), so assert containment, not prefix.
+    for (const h of hits) expect(h.qualifiedName.toLowerCase()).toContain("order");
     const names = hits.map((h) => h.qualifiedName);
     expect(names).toContain("OrderRepository");
     expect(names).toContain("OrderRepository.findById");
@@ -119,18 +121,62 @@ describe.runIf(run)("structural + search", () => {
     expect(meta.calls).toEqual(["Order.find"]);
   });
 
-  it("lists test files and filters them by a path fragment", async () => {
+  it("lists test files and filters them by chunk content mentioning the target", async () => {
     const { findTests } = await import("@/lib/search/structural");
 
     const all = await findTests(projectId);
     expect(all).toHaveLength(1);
     expect(all[0].path).toContain("orders.test.ts");
 
-    const matching = await findTests(projectId, "orders");
-    expect(matching).toHaveLength(1);
-    expect(matching[0].path).toContain("orders.test.ts");
+    // The test file calls cancelOrder; its PATH contains neither that symbol
+    // name nor (for the second assertion) the word "orders" as a path
+    // fragment a caller would search by.
+    const bySymbol = await findTests(projectId, "cancelOrder");
+    expect(bySymbol).toHaveLength(1);
+    expect(bySymbol[0].path).toContain("orders.test.ts");
 
-    expect(await findTests(projectId, "zzz-no-such-path")).toHaveLength(0);
+    const byService = await findTests(projectId, "OrderService");
+    expect(byService).toHaveLength(1);
+    expect(byService[0].path).toContain("orders.test.ts");
+
+    expect(await findTests(projectId, "zzz-no-such-symbol")).toHaveLength(0);
+  });
+
+  it("searchSymbols treats % and _ in the query literally, not as LIKE wildcards", async () => {
+    const { prisma } = await import("@/lib/prisma");
+    const { searchSymbols } = await import("@/lib/search/structural");
+    const file = await prisma().file.findFirstOrThrow({ where: { projectId } });
+    await prisma().symbol.createMany({
+      data: [
+        {
+          projectId,
+          fileId: file.id,
+          name: "100%_coverage",
+          qualifiedName: "100%_coverage",
+          kind: "function",
+          language: "typescript",
+          startLine: 1,
+          endLine: 1,
+        },
+        {
+          projectId,
+          fileId: file.id,
+          name: "100X_coverage",
+          qualifiedName: "100X_coverage",
+          kind: "function",
+          language: "typescript",
+          startLine: 1,
+          endLine: 1,
+        },
+      ],
+    });
+
+    const percent = await searchSymbols(projectId, "100%", { limit: 20 });
+    expect(percent.map((s) => s.name)).toEqual(["100%_coverage"]);
+
+    // Literal "100_" occurs in neither symbol; as a wildcard it matches both.
+    const underscore = await searchSymbols(projectId, "100_", { limit: 20 });
+    expect(underscore).toEqual([]);
   });
 
   it("performs lexical search over chunk content", async () => {

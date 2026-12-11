@@ -1,12 +1,6 @@
-import { z } from "zod";
-import { route, json, getParam } from "@/lib/http";
-import { requirePrincipal, requireScopedProject } from "@/lib/api/guard";
-import { searchProject } from "@/lib/search/search";
-import type { ChunkType } from "@/generated/prisma/enums";
-
-export const runtime = "nodejs";
-
-const CHUNK_TYPES = ["code", "test", "documentation", "configuration"] as const;
+import { executeSearch, parseSearchQuery } from "@/app/api/v1/_lib/search";
+import { requireScopedProject } from "@/lib/api/guard";
+import { json, route } from "@/lib/http";
 
 /**
  * GET /api/v1/projects/:idOrSlug/search?q=...&mode=hybrid|lexical|semantic|symbol&limit=&chunkTypes=&languages=
@@ -14,37 +8,7 @@ const CHUNK_TYPES = ["code", "test", "documentation", "configuration"] as const;
 export async function GET(request: Request, context: { params: Promise<{ idOrSlug: string }> }) {
   return route(async (req) => {
     const { idOrSlug } = await context.params;
-    const { project } = await requireScopedProject(req, getParam({ idOrSlug }, "idOrSlug"));
-    const { searchParams } = new URL(req.url);
-    const q = searchParams.get("q") ?? "";
-    if (!q.trim()) return json({ items: [], sources: { vector: 0, lexical: 0, symbol: 0 }, tookMs: 0 });
-
-    const schema = z.object({
-      mode: z.enum(["hybrid", "lexical", "semantic", "symbol"]).default("hybrid"),
-      limit: z.coerce.number().int().min(1).max(50).default(10),
-      chunkTypes: z
-        .string()
-        .optional()
-        .transform((v) =>
-          v
-            ? (v.split(",").filter((t) => CHUNK_TYPES.includes(t as (typeof CHUNK_TYPES)[number])) as ChunkType[])
-            : undefined,
-        ),
-      languages: z.string().optional().transform((v) => (v ? v.split(",").filter(Boolean) : undefined)),
-    });
-    const parsed = schema.parse({
-      mode: searchParams.get("mode") ?? undefined,
-      limit: searchParams.get("limit") ?? undefined,
-      chunkTypes: searchParams.get("chunkTypes") ?? undefined,
-      languages: searchParams.get("languages") ?? undefined,
-    });
-
-    const result = await searchProject(project.id, q, {
-      mode: parsed.mode,
-      limit: parsed.limit,
-      chunkTypes: parsed.chunkTypes,
-      languages: parsed.languages,
-    });
-    return json(result);
-  })(request, {});
+    const { project } = await requireScopedProject(req, idOrSlug);
+    return json(await executeSearch(project.id, parseSearchQuery(req)));
+  })(request);
 }

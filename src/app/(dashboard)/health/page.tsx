@@ -1,31 +1,36 @@
 import { api } from "@/components/dashboard/data"
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { CircleCheckIcon, OctagonXIcon, DatabaseIcon, BoxesIcon, ListTodoIcon, ZapIcon, FolderGit2Icon, ServerCogIcon } from "lucide-react"
+import { OctagonXIcon, DatabaseIcon, BoxesIcon, ListTodoIcon, ZapIcon, FolderGit2Icon, ServerCogIcon } from "lucide-react"
 import type { HealthResponse } from "@/components/dashboard/types"
+import { formatRelative } from "@/components/dashboard/types"
 
 interface CheckProps {
   icon: React.ReactNode
   name: string
   detail: string
   healthy: boolean
+  state?: "pass" | "fail" | "neutral"
   error?: string
 }
 
-function Check({ icon, name, detail, healthy, error }: CheckProps) {
+function Check({ icon, name, detail, healthy, state, error }: CheckProps) {
+  const badgeState = state ?? (healthy ? "pass" : "fail")
   return (
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
           {icon}
           {name}
-          <Badge variant={healthy ? "outline" : "destructive"}>{healthy ? "pass" : "fail"}</Badge>
+          <Badge variant={badgeState === "pass" ? "outline" : badgeState === "fail" ? "destructive" : "secondary"}>
+            {badgeState === "pass" ? "pass" : badgeState === "fail" ? "fail" : "not configured"}
+          </Badge>
         </CardTitle>
       </CardHeader>
       <CardContent>
         <p className="text-sm text-muted-foreground">{detail}</p>
-        {!healthy && error && <p className="mt-2 break-words font-mono text-xs text-destructive">{error}</p>}
+        {badgeState === "fail" && error && <p className="mt-2 break-words font-mono text-xs text-destructive">{error}</p>}
       </CardContent>
     </Card>
   )
@@ -34,6 +39,10 @@ function Check({ icon, name, detail, healthy, error }: CheckProps) {
 export default async function HealthPage() {
   const health = await api<HealthResponse>("/api/v1/health")
   const checks = health.checks
+  const workers = checks.workers
+  const workersDetail = workers.alive
+    ? `Heartbeat ${workers.lastHeartbeatAt ? formatRelative(workers.lastHeartbeatAt) : "recent"} · ${workers.activeJobs} active job${workers.activeJobs === 1 ? "" : "s"}, ${workers.recentCompleted} completed in the last 15m${workers.configuredConcurrency ? ` · concurrency ${workers.configuredConcurrency}` : ""}.`
+    : `No recent worker heartbeat${workers.lastHeartbeatAt ? ` (last seen ${formatRelative(workers.lastHeartbeatAt)})` : ""} — jobs may not be processing.`
 
   return (
     <div className="flex flex-col gap-6">
@@ -88,6 +97,7 @@ export default async function HealthPage() {
               : "Not configured — semantic search disabled."
           }
           healthy={checks.embedding.healthy}
+          state={checks.embedding.configured ? undefined : "neutral"}
           error={checks.embedding.error}
         />
         <Check
@@ -99,8 +109,8 @@ export default async function HealthPage() {
         <Check
           icon={<ServerCogIcon />}
           name="Workers"
-          detail={`${checks.workers.activeJobs} active job${checks.workers.activeJobs === 1 ? "" : "s"}, ${checks.workers.recentCompleted} completed in the last 15m.`}
-          healthy={checks.workers.activeJobs === 0 || checks.workers.recentCompleted > 0}
+          detail={workersDetail}
+          healthy={workers.alive}
         />
       </div>
     </div>

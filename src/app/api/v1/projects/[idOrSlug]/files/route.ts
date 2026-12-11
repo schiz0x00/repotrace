@@ -1,33 +1,39 @@
 import { z } from "zod";
-import { route, json, getParam } from "@/lib/http";
 import { requireScopedProject } from "@/lib/api/guard";
+import { json, queryParams, route } from "@/lib/http";
 import { prisma } from "@/lib/prisma";
+import { FileStatus } from "@/generated/prisma/enums";
+import { escapeLike } from "@/lib/search/lexical";
 
-export const runtime = "nodejs";
+const filesQuerySchema = z.object({
+  path: z
+    .string()
+    .trim()
+    .max(500)
+    .optional()
+    .transform((value) => value || undefined),
+  status: z.enum(FileStatus).optional(),
+  language: z
+    .string()
+    .trim()
+    .max(40)
+    .optional()
+    .transform((value) => value || undefined),
+  page: z.coerce.number().int().min(1).max(10_000).default(1),
+  pageSize: z.coerce.number().int().min(1).max(200).default(50),
+});
 
 /** GET /api/v1/projects/:idOrSlug/files?path=&status=&language=&page=&pageSize= */
 export async function GET(request: Request, context: { params: Promise<{ idOrSlug: string }> }) {
   return route(async (req) => {
     const { idOrSlug } = await context.params;
-    const { project } = await requireScopedProject(req, getParam({ idOrSlug }, "idOrSlug"));
-    const { searchParams } = new URL(req.url);
-    const schema = z.object({
-      path: z.string().optional(),
-      status: z.enum(["indexed", "failed", "removed"]).optional(),
-      language: z.string().optional(),
-      page: z.coerce.number().int().min(1).default(1),
-      pageSize: z.coerce.number().int().min(1).max(200).default(50),
-    });
-    const parsed = schema.parse({
-      path: searchParams.get("path") ?? undefined,
-      status: searchParams.get("status") ?? undefined,
-      language: searchParams.get("language") ?? undefined,
-      page: searchParams.get("page") ?? undefined,
-      pageSize: searchParams.get("pageSize") ?? undefined,
-    });
+    const { project } = await requireScopedProject(req, idOrSlug);
+    const parsed = filesQuerySchema.parse(queryParams(req));
     const where = {
       projectId: project.id,
-      ...(parsed.path ? { path: { contains: parsed.path } } : {}),
+      // Prisma `contains` is a LIKE pattern: escape %, _ and \ so the
+      // filter matches the literal path text the caller typed.
+      ...(parsed.path ? { path: { contains: escapeLike(parsed.path) } } : {}),
       ...(parsed.status ? { status: parsed.status } : {}),
       ...(parsed.language ? { language: parsed.language } : {}),
     };
@@ -35,7 +41,9 @@ export async function GET(request: Request, context: { params: Promise<{ idOrSlu
       prisma().file.count({ where }),
       prisma().file.findMany({
         where,
-        orderBy: { path: "asc" },
+        // Path is unique per repository; id breaks any residual tie so
+        // pagination never repeats or skips a row between pages.
+        orderBy: [{ path: "asc" }, { id: "asc" }],
         skip: (parsed.page - 1) * parsed.pageSize,
         take: parsed.pageSize,
         select: {
@@ -52,5 +60,5 @@ export async function GET(request: Request, context: { params: Promise<{ idOrSlu
       }),
     ]);
     return json({ files: rows, total, page: parsed.page, pageSize: parsed.pageSize });
-  })(request, {});
+  })(request);
 }

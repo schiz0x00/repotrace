@@ -1,18 +1,29 @@
-import { route, json, getParam } from "@/lib/http";
+import { z } from "zod";
 import { requireScopedProject } from "@/lib/api/guard";
-import { findDependencies, findSymbol } from "@/lib/search/structural";
-
-export const runtime = "nodejs";
+import { json, route } from "@/lib/http";
+import { findSymbol } from "@/lib/search/structural";
 
 /** GET /api/v1/projects/:idOrSlug/symbols/:name/dependencies */
-export async function GET(request: Request, context: { params: Promise<Record<string, string>> }) {
+export async function GET(
+  request: Request,
+  context: { params: Promise<{ idOrSlug: string; name: string }> },
+) {
   return route(async (req) => {
-    const params = await context.params;
-    const { project } = await requireScopedProject(req, getParam(params, "idOrSlug"));
-    const name = getParam(params, "name");
-    const symbol = await findSymbol(project.id, name);
-    if (!symbol) return json({ symbol: name, dependencies: null });
-    const deps = await findDependencies(project.id, name);
-    return json({ symbol: name, definition: symbol, dependencies: deps });
-  })(request, {});
+    const { idOrSlug, name } = await context.params;
+    const { project } = await requireScopedProject(req, idOrSlug);
+    // Same 500-char bound as the MCP tools and the symbols `q` parameter:
+    // a longer name can never match an indexed symbol.
+    const symbolName = z.string().max(500).parse(name);
+    const symbol = await findSymbol(project.id, symbolName);
+    if (!symbol) return json({ symbol: symbolName, definition: null, dependencies: null });
+    // Derived from the already-fetched symbol (findDependencies would look
+    // it up again and could disagree if it changed between the two reads).
+    const deps = {
+      calls: symbol.calls,
+      imports: symbol.imports,
+      extends: symbol.extends,
+      implements: symbol.implements,
+    };
+    return json({ symbol: symbolName, definition: symbol, dependencies: deps });
+  })(request);
 }

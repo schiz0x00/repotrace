@@ -1,22 +1,22 @@
 import { z } from "zod";
-import { route, json, jsonBody } from "@/lib/http";
-import { requirePrincipal } from "@/lib/api/guard";
-import { prisma } from "@/lib/prisma";
 import { generateApiKey } from "@/lib/api-keys";
+import { requireSession } from "@/lib/api/guard";
+import { json, jsonBody, route } from "@/lib/http";
+import { prisma } from "@/lib/prisma";
+import { requireProjectByIdOrSlug } from "@/lib/projects/service";
 
-export const runtime = "nodejs";
-
-const createSchema = z.object({
-  name: z.string().min(1).max(120),
-  projectId: z.string().optional().nullable(),
+const createApiKeySchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  /** Project scope: a project id or slug, or null/omitted for an unscoped key. */
+  projectId: z.string().trim().min(1).max(200).optional().nullable(),
 });
 
-/** GET /api/v1/api-keys — list machine credentials (metadata only) */
+/** GET /api/v1/api-keys — list machine credentials (metadata only, session required) */
 export async function GET(request: Request) {
   return route(async (req) => {
-    await requirePrincipal(req);
+    await requireSession(req);
     const keys = await prisma().apiKey.findMany({
-      orderBy: { createdAt: "desc" },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       select: {
         id: true,
         name: true,
@@ -29,7 +29,7 @@ export async function GET(request: Request) {
       },
     });
     return json({ apiKeys: keys });
-  })(request, {});
+  })(request);
 }
 
 /**
@@ -38,20 +38,22 @@ export async function GET(request: Request) {
  */
 export async function POST(request: Request) {
   return route(async (req) => {
-    const principal = await requirePrincipal(req);
-    if (principal.type === "api_key") {
-      return json({ error: { code: "forbidden", message: "API keys cannot create other API keys" } }, 403);
-    }
-    const body = createSchema.parse(await jsonBody(req));
+    await requireSession(req);
+    const body = createApiKeySchema.parse(await jsonBody(req));
+    const projectId = body.projectId
+      ? (await requireProjectByIdOrSlug(body.projectId)).id
+      : null;
     const { plaintext, prefix, hash } = generateApiKey();
-    await prisma().apiKey.create({
-      data: {
-        name: body.name,
-        keyPrefix: prefix,
-        keyHash: hash,
-        projectId: body.projectId ?? null,
-      },
+    const created = await prisma().apiKey.create({
+      data: { name: body.name, keyPrefix: prefix, keyHash: hash, projectId },
+      select: { id: true, name: true, projectId: true },
     });
-    return json({ apiKey: { name: body.name, key: plaintext, prefix } }, 201);
-  })(request, {});
+    const response = json(
+      { apiKey: { id: created.id, name: created.name, key: plaintext, prefix, projectId: created.projectId } },
+      201,
+    );
+    // The plaintext key is shown exactly once; never let a cache store it.
+    response.headers.set("cache-control", "private, no-store");
+    return response;
+  })(request);
 }

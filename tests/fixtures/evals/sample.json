@@ -1,0 +1,61 @@
+[
+  {
+    "id": "cancel-order",
+    "projectSlug": "order-service",
+    "query": "cancelOrder",
+    "mode": "symbol",
+    "expectedFiles": ["src/orders/service.ts"],
+    "expectedSymbols": ["OrderService.cancelOrder"]
+  },
+  {
+    "id": "expiry-notification-flow",
+    "projectSlug": "order-service",
+    "query": "when a pickup reservation expires how is the customer notified",
+    "expectedFiles": ["docs/FLOWS.md", "src/notify/service.py"],
+    "expectedSymbols": ["NotificationService.send_expiring"]
+  },
+  {
+    "id": "find-order-by-id",
+    "projectSlug": "order-service",
+    "query": "find an order by its id in the repository",
+    "expectedFiles": ["src/orders/model.ts"],
+    "expectedSymbols": ["OrderRepository.findById"]
+  },
+  {
+    "id": "list-pending-orders",
+    "projectSlug": "order-service",
+    "query": "list all pending orders",
+    "expectedFiles": ["src/orders/service.ts"],
+    "expectedSymbols": ["OrderService.listPending"]
+  },
+  {
+    "id": "send-expiring-notification",
+    "projectSlug": "order-service",
+    "query": "send expiring notification to customer python",
+    "expectedFiles": ["src/notify/service.py"],
+    "expectedSymbols": ["NotificationService.send_expiring"]
+  },
+  {
+    "id": "cancellation-flow-docs",
+    "projectSlug": "order-service",
+    "query": "order cancellation state cancelled notification flow",
+    "mode": "lexical",
+    "expectedFiles": ["docs/FLOWS.md"],
+    "expectedSymbols": []
+  },
+  {
+    "id": "save-order",
+    "projectSlug": "order-service",
+    "query": "OrderRepository save",
+    "mode": "symbol",
+    "expectedFiles": ["src/orders/model.ts"],
+    "expectedSymbols": ["OrderRepository.save"]
+  },
+  {
+    "id": "notify-expired-orders-bulk",
+    "projectSlug": "order-service",
+    "query": "notify all expired orders in bulk over smtp",
+    "expectedFiles": ["src/notify/service.py"],
+    "expectedSymbols": ["notify_expired_orders", "NotificationService.send_expiring"]
+  }
+]

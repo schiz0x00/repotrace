@@ -1,77 +1,89 @@
-import { mkdir, readdir, rm, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readdir, rm, stat, utimes } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { env } from "@/lib/env";
 import { decryptSecret, encryptSecret } from "@/lib/encryption";
+import { AppError } from "@/lib/errors";
+import type { RepoCredentials } from "@/lib/git/git";
 
 /**
  * Repository workspaces: isolated clone directories, one per project.
  * Workspace contents are temporary indexing material, never the source of
  * truth — PostgreSQL and Qdrant are. Stale workspaces are pruned after
- * WORKSPACE_RETENTION_DAYS.
+ * WORKSPACE_RETENTION_DAYS and re-cloned on demand.
  */
 
 export function workspaceRoot(): string {
-  return env().WORKSPACE_DIR;
+  return resolve(env().WORKSPACE_DIR);
+}
+
+function projectDir(projectId: string): string {
+  // Project ids are database-generated (cuids). Anything else — a value
+  // containing a path separator or `..` — must never reach the filesystem
+  // operations below (workspace removal is recursive).
+  if (!/^[A-Za-z0-9_-]+$/.test(projectId)) {
+    throw new Error("Invalid project id for workspace path");
+  }
+  return join(workspaceRoot(), projectId);
 }
 
 export function workspaceForProject(projectId: string): string {
-  return join(workspaceRoot(), projectId, "repo");
+  return join(projectDir(projectId), "repo");
 }
 
-/** Credentials (HTTPS token or similar) supplied by the operator. */
-export interface RepoCredentials {
-  username?: string;
-  token: string;
-}
-
-/**
- * Builds a git URL with credentials, or returns the URL unchanged when no
- * credentials are configured. The token is passed via askpass at fetch time,
- * never persisted into .git/config.
- */
-export function authUrl(url: string, creds?: RepoCredentials | null): string {
-  if (!creds) return url;
-  try {
-    const parsed = new URL(url);
-    if (parsed.username || parsed.password) return url;
-    parsed.username = encodeURIComponent(creds.username ?? "x-access-token");
-    parsed.password = encodeURIComponent(creds.token);
-    return parsed.toString();
-  } catch {
-    return url;
-  }
-}
-
+/** Decrypts stored credentials; throws when the ciphertext cannot be read. */
 export function decryptRepoCredentials(encrypted: string | null): RepoCredentials | null {
   if (!encrypted) return null;
+  let parsed: unknown;
   try {
-    const raw = decryptSecret(encrypted);
-    const parsed = JSON.parse(raw) as RepoCredentials;
-    if (!parsed.token) return null;
-    return parsed;
-  } catch {
-    return null;
+    parsed = JSON.parse(decryptSecret(encrypted)) as unknown;
+  } catch (err) {
+    // A missing key is an operator-configuration failure (503), distinct
+    // from corrupt ciphertext: keep it so callers do not retry it as a
+    // transient sync/embedding error.
+    if (err instanceof AppError) throw err;
+    // Failing loudly beats silently cloning without credentials.
+    throw new Error(
+      "Stored credentials could not be decrypted; check REPO_CREDENTIALS_KEY or re-enter the credentials",
+    );
   }
+  // Decryptable but not the object shape encryptRepoCredentials writes
+  // (corrupt or hand-edited row): report it like any other unreadable
+  // stored credential instead of crashing on a missing field downstream.
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(
+      "Stored credentials could not be decrypted; check REPO_CREDENTIALS_KEY or re-enter the credentials",
+    );
+  }
+  const { token, username } = parsed as { token?: unknown; username?: unknown };
+  if (typeof token !== "string" || !token) return null;
+  const creds: RepoCredentials = { token };
+  if (typeof username === "string" && username) creds.username = username;
+  return creds;
 }
 
 export function encryptRepoCredentials(creds: RepoCredentials): string {
   return encryptSecret(JSON.stringify(creds));
 }
 
-/** Ensures the workspace directory exists and is isolated per project. */
+/**
+ * Ensures the project's workspace parent exists and marks it as in use, so
+ * {@link pruneWorkspaces} never removes a workspace a job is working in.
+ * Returns the clone directory (which may not exist yet).
+ */
 export async function ensureWorkspace(projectId: string): Promise<string> {
-  const root = workspaceRoot();
-  await mkdir(root, { recursive: true });
+  const dir = projectDir(projectId);
+  await mkdir(dir, { recursive: true });
+  const now = new Date();
+  await utimes(dir, now, now);
   return workspaceForProject(projectId);
 }
 
 /** Removes a project's workspace (used by delete_project jobs). */
 export async function removeWorkspace(projectId: string): Promise<void> {
-  const dir = workspaceForProject(projectId);
-  await rm(dir, { recursive: true, force: true });
+  await rm(projectDir(projectId), { recursive: true, force: true });
 }
 
-/** Prunes stale workspaces. Returns the number of directories removed. */
+/** Prunes workspaces unused for WORKSPACE_RETENTION_DAYS. Returns the count removed. */
 export async function pruneWorkspaces(): Promise<number> {
   const days = env().WORKSPACE_RETENTION_DAYS;
   if (days <= 0) return 0;

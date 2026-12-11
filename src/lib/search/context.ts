@@ -1,4 +1,3 @@
-import { prisma } from "@/lib/prisma";
 import { hybridSearch, type SearchResultItem } from "@/lib/search/hybrid";
 import {
   findReferences,
@@ -6,32 +5,33 @@ import {
   findSymbol,
   type SymbolHit,
 } from "@/lib/search/structural";
-import { searchProject, type SearchResponse } from "@/lib/search/search";
 
 /**
  * Context bundles are the primary retrieval output: a curated, project-scoped
  * answer to a natural-language question, not raw database rows.
  *
  * {
- *   query, symbols: [...], tests: [...], docs: [...], relationships: [...]
+ *   query, symbols: [...], tests: [...], docs: [...], relationships: [...],
+ *   warnings: [...]
  * }
  */
 
 export interface ContextRelationship {
   from: string;
   to: string;
-  kind: "calls" | "imports" | "extends";
+  kind: "calls" | "imports" | "extends" | "implements";
 }
 
 export interface ContextBundle {
   query: string;
   projectId: string;
-  symbols: Array<SearchResultItem & { fileId: string }>;
+  symbols: SearchResultItem[];
   relatedSymbols: SymbolHit[];
   tests: SymbolHit[];
   docs: SearchResultItem[];
   relationships: ContextRelationship[];
   sources: { vector: number; lexical: number; symbol: number };
+  warnings: string[];
   tookMs: number;
 }
 
@@ -51,43 +51,70 @@ export async function buildContextBundle(
 
   const symbols = results.items.filter((i) => i.symbol).slice(0, limit);
   const docs = results.items.filter((i) => i.chunkType === "documentation").slice(0, limit);
-  const tests: SymbolHit[] = [];
 
-  // Tests for the top symbols.
-  for (const item of symbols.slice(0, 4)) {
-    if (!item.symbol) continue;
-    const hits = await findTests(projectId, item.symbol.split(".").pop() ?? item.symbol, 5);
+  // Independent lookups run concurrently; results are merged afterwards in
+  // ranked-symbol order so the bundle stays deterministic.
+  const [testHitsBySymbol, resolvedSymbols] = await Promise.all([
+    Promise.all(
+      symbols.slice(0, 4).map(async (item) =>
+        item.symbol
+          ? findTests(projectId, item.symbol.split(".").pop() ?? item.symbol, 5)
+          : [],
+      ),
+    ),
+    Promise.all(
+      symbols.slice(0, 6).map(async (item) =>
+        item.symbol ? findSymbol(projectId, item.symbol) : null,
+      ),
+    ),
+  ]);
+
+  const tests: SymbolHit[] = [];
+  for (const hits of testHitsBySymbol) {
     for (const h of hits) {
       if (!tests.some((t) => t.qualifiedName === h.qualifiedName)) tests.push(h);
     }
-    if (tests.length >= 10) break;
   }
 
-  // Relationships between the top symbols and what they call/import.
+  // Callees and referrers of each resolved symbol, fetched concurrently per
+  // symbol and merged below in symbol order.
+  const perSymbol = await Promise.all(
+    resolvedSymbols.map(async (symbol) => {
+      if (!symbol) return null;
+      const calls = symbol.calls.slice(0, 6);
+      const [callees, refs] = await Promise.all([
+        Promise.all(calls.map((call) => findSymbol(projectId, call.split(".").pop() ?? call))),
+        findReferences(projectId, symbol.name, 5),
+      ]);
+      return { symbol, calls, callees, refs };
+    }),
+  );
+
   const relationships: ContextRelationship[] = [];
   const relatedSymbols: SymbolHit[] = [];
-  for (const item of symbols.slice(0, 6)) {
-    if (!item.symbol) continue;
-    const symbol = await findSymbol(projectId, item.symbol);
-    if (!symbol) continue;
-    for (const call of symbol.calls.slice(0, 6)) {
+  const addRelated = (hit: SymbolHit) => {
+    if (!relatedSymbols.some((r) => r.id === hit.id)) relatedSymbols.push(hit);
+  };
+  for (const entry of perSymbol) {
+    if (!entry) continue;
+    const { symbol, calls, callees, refs } = entry;
+    calls.forEach((call, i) => {
       relationships.push({ from: symbol.qualifiedName, to: call, kind: "calls" });
-      const callee = await findSymbol(projectId, call.split(".").pop() ?? call);
-      if (callee && !relatedSymbols.some((r) => r.id === callee.id)) relatedSymbols.push(callee);
-    }
+      const callee = callees[i];
+      if (callee) addRelated(callee);
+    });
     for (const imp of symbol.imports.slice(0, 6)) {
       relationships.push({ from: symbol.qualifiedName, to: imp, kind: "imports" });
     }
     for (const ext of symbol.extends.slice(0, 3)) {
       relationships.push({ from: symbol.qualifiedName, to: ext, kind: "extends" });
     }
-    const refs = await findReferences(projectId, symbol.name, 5);
-    for (const r of refs) {
-      if (!relatedSymbols.some((x) => x.id === r.id)) relatedSymbols.push(r);
+    for (const impl of symbol.implements.slice(0, 3)) {
+      relationships.push({ from: symbol.qualifiedName, to: impl, kind: "implements" });
     }
+    refs.forEach(addRelated);
   }
 
-  const { sources } = results;
   return {
     query,
     projectId,
@@ -96,10 +123,8 @@ export async function buildContextBundle(
     tests: tests.slice(0, 8),
     docs,
     relationships: relationships.slice(0, 15),
-    sources,
+    sources: results.sources,
+    warnings: results.warnings,
     tookMs: Date.now() - started,
   };
 }
-
-export { searchProject };
-export type { SearchResponse };

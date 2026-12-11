@@ -4,7 +4,7 @@ import * as React from "react"
 import Link from "next/link"
 import { Suspense } from "react"
 import { useRouter, useSearchParams } from "next/navigation"
-import { authClient, errorMessage } from "@/components/dashboard/auth-client"
+import { authClient, errorMessage, safeNextPath } from "@/components/dashboard/auth-client"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -29,27 +29,41 @@ export default function LoginPage() {
 function LoginForm() {
   const router = useRouter()
   const searchParams = useSearchParams()
-  const next = searchParams.get("next") ?? "/"
+  const next = safeNextPath(searchParams.get("next"))
   const [email, setEmail] = React.useState("")
   const [password, setPassword] = React.useState("")
   const [pending, setPending] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
 
+  // Ref guard alongside `pending` state, so rapid repeats before a
+  // re-render cannot submit twice (same pattern as the project forms).
+  const submitInFlight = React.useRef(false)
+
   const onSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (pending || submitInFlight.current) return
+    submitInFlight.current = true
     setPending(true)
     setError(null)
-    const { error } = await authClient().signIn.email({ email, password })
-    if (error) {
-      setError(errorMessage(error))
+    try {
+      const { error } = await authClient().signIn.email({ email, password })
+      if (error) {
+        setError(errorMessage(error))
+        setPending(false)
+        submitInFlight.current = false
+        return
+      }
+    } catch (err) {
+      setError(errorMessage(err))
       setPending(false)
+      submitInFlight.current = false
       return
     }
-    router.push("/");
+    router.push(next);
   }
 
   return (
-    <form onSubmit={onSubmit} className="gap-1.5! flex-col!">
+    <form onSubmit={onSubmit} className="flex gap-1.5! flex-col!">
       <CardHeader>
         <CardTitle>Sign in</CardTitle>
         <CardDescription>Welcome back to Repotrace.</CardDescription>
@@ -94,7 +108,7 @@ function LoginForm() {
       </CardFooter>
       <div className="px-4! py-2! text-sm text-muted-foreground">
         New to Repotrace?{" "}
-        <Link href="/signup" className="text-foreground hover:underline">
+        <Link href={next === "/" ? "/signup" : `/signup?next=${encodeURIComponent(next)}`} className="text-foreground hover:underline">
           Create an account
         </Link>
       </div>

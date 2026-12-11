@@ -1,20 +1,19 @@
 import type { ChunkType } from "@/generated/prisma/enums";
-import { notFound } from "@/lib/errors";
+import { notFound, unavailable } from "@/lib/errors";
 import { prisma } from "@/lib/prisma";
 import { recordMetric } from "@/lib/metrics";
-import { hybridSearch, type HybridOptions, type HybridResult, type SearchResultItem } from "@/lib/search/hybrid";
-import { lexicalSearch, type LexicalHit } from "@/lib/search/lexical";
-import { semanticSearch } from "@/lib/search/semantic";
-import {
-  findDependencies,
-  findReferences,
-  findSymbol,
-  findTests,
-  searchSymbols,
-  type SymbolHit,
-} from "@/lib/search/structural";
+import { hybridSearch, type SearchResultItem } from "@/lib/search/hybrid";
+import { lexicalSearch, symbolNameSearch, type LexicalHit } from "@/lib/search/lexical";
+import { semanticSearch, SemanticUnavailableError } from "@/lib/search/semantic";
 
-export type SearchMode = "hybrid" | "lexical" | "semantic" | "symbol";
+export const SEARCH_MODES = ["hybrid", "lexical", "semantic", "symbol"] as const;
+export type SearchMode = (typeof SEARCH_MODES)[number];
+
+/** Chunk types a search can be restricted to. */
+export const SEARCHABLE_CHUNK_TYPES = ["code", "test", "documentation", "configuration"] as const;
+
+export const MAX_SEARCH_LIMIT = 50;
+export const MAX_QUERY_LENGTH = 2000;
 
 export interface SearchOptions {
   mode?: SearchMode;
@@ -30,21 +29,12 @@ export interface SearchResponse {
   project: { id: string; slug: string; name: string };
   items: SearchResultItem[];
   sources: { vector: number; lexical: number; symbol: number };
+  /** Present when part of the retrieval could not run. */
+  warnings: string[];
   tookMs: number;
 }
 
-/** Resolves a project by id or slug; throws 404 when missing. */
-export async function requireProject(idOrSlug: string) {
-  const project = await prisma().project.findFirst({
-    where: {
-      OR: [{ id: idOrSlug }, { slug: idOrSlug }],
-    },
-    include: { repository: true },
-  });
-  if (!project) throw notFound("project_not_found", "Project not found");
-  return project;
-}
-
+/** The single search entry point behind the REST API, MCP and the eval harness. */
 export async function searchProject(
   projectId: string,
   query: string,
@@ -58,96 +48,55 @@ export async function searchProject(
   if (!project) throw notFound("project_not_found", "Project not found");
 
   const mode = opts.mode ?? "hybrid";
-  const limit = Math.min(50, opts.limit ?? 10);
-  const common: HybridOptions = {
-    limit,
-    chunkTypes: opts.chunkTypes,
-    languages: opts.languages,
-    lexicalWeight: opts.lexicalWeight,
-  };
+  const limit = Math.min(MAX_SEARCH_LIMIT, Math.max(1, opts.limit ?? 10));
+  const filters = { chunkTypes: opts.chunkTypes, languages: opts.languages };
 
   let items: SearchResultItem[] = [];
-  let sources = { vector: 0, lexical: 0, symbol: 0 };
+  let warnings: string[] = [];
+  const sources = { vector: 0, lexical: 0, symbol: 0 };
   if (mode === "lexical") {
-    const hits = await lexicalSearch(projectId, query, common);
-    items = hits.map(toItem);
+    items = (await lexicalSearch(projectId, query, { limit, ...filters })).map((hit) => fromHit(hit, "lexical"));
     sources.lexical = items.length;
+  } else if (mode === "symbol") {
+    items = (await symbolNameSearch(projectId, query, { limit, ...filters })).map((hit) => fromHit(hit, "symbol"));
+    sources.symbol = items.length;
   } else if (mode === "semantic") {
-    const hits = await semanticSearch(projectId, query, {
-      limit: limit * 3,
-      chunkTypes: opts.chunkTypes,
-      languages: opts.languages,
-    });
-    items = hits
-      .map((h) => ({
+    try {
+      const hits = await semanticSearch(projectId, query, { limit, ...filters });
+      items = hits.map((h) => ({
         chunkId: h.payload.chunk_id,
         fileId: h.payload.file_id,
         path: h.payload.path,
         language: h.payload.language,
         symbol: h.payload.symbol,
-        symbolKind: h.payload.kind,
+        symbolKind: h.payload.symbol ? h.payload.kind : null,
         startLine: h.payload.start_line,
         endLine: h.payload.end_line,
         content: h.payload.content,
         chunkType: h.payload.chunk_type as ChunkType,
         score: h.score,
         hybridScore: h.score,
-        provenance: ["vector" as const],
-      }))
-      .slice(0, limit);
+        provenance: ["vector"],
+      }));
+    } catch (err) {
+      // Explicitly requested semantic search cannot degrade to something else.
+      if (err instanceof SemanticUnavailableError) throw unavailable("semantic_unavailable", err.message);
+      throw err;
+    }
     sources.vector = items.length;
-  } else if (mode === "symbol") {
-    const hits = await searchSymbols(projectId, query, { limit: limit * 3 });
-    items = hits.map((s) => ({
-      chunkId: null,
-      fileId: "",
-      path: s.path,
-      language: s.language,
-      symbol: s.qualifiedName,
-      symbolKind: s.kind,
-      startLine: s.startLine,
-      endLine: s.endLine,
-      content: "",
-      chunkType: "code" as ChunkType,
-      score: 1,
-      hybridScore: 1,
-      provenance: ["symbol" as const],
-    }));
-    sources.symbol = items.length;
   } else {
-    const result = await hybridSearch(projectId, query, common);
+    const result = await hybridSearch(projectId, query, { limit, ...filters, lexicalWeight: opts.lexicalWeight });
     items = result.items;
-    sources = result.sources;
+    warnings = result.warnings;
+    Object.assign(sources, result.sources);
   }
 
-  await recordMetric("search_latency_ms", Date.now() - started, projectId);
-  return {
-    mode,
-    query,
-    project,
-    items,
-    sources,
-    tookMs: Date.now() - started,
-  };
+  const tookMs = Date.now() - started;
+  void recordMetric("search_latency_ms", tookMs, projectId);
+  return { mode, query, project, items, sources, warnings, tookMs };
 }
 
-export { findDependencies, findReferences, findSymbol, findTests, searchSymbols };
-export type { LexicalHit, SymbolHit };
-
-export function toItem(hit: LexicalHit): SearchResultItem {
-  return {
-    chunkId: hit.chunkId,
-    fileId: hit.fileId,
-    path: hit.path,
-    language: hit.language,
-    symbol: hit.symbol,
-    symbolKind: hit.symbolKind,
-    startLine: hit.startLine,
-    endLine: hit.endLine,
-    content: hit.content,
-    chunkType: hit.chunkType,
-    score: hit.score,
-    hybridScore: hit.score,
-    provenance: ["lexical"],
-  };
+function fromHit(hit: LexicalHit, source: "lexical" | "symbol"): SearchResultItem {
+  const { score, ...rest } = hit;
+  return { ...rest, score, hybridScore: score, provenance: [source] };
 }

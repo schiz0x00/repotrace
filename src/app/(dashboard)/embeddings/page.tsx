@@ -4,7 +4,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Badge } from "@/components/ui/badge"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { CircleCheckIcon, OctagonXIcon, BoxesIcon, Loader2Icon } from "lucide-react"
+import { CircleCheckIcon, OctagonXIcon, BoxesIcon } from "lucide-react"
 import type { HealthResponse, IndexStatus, ProjectDto } from "@/components/dashboard/types"
 import { formatNumber } from "@/components/dashboard/types"
 
@@ -19,16 +19,23 @@ interface IndexStatusResponse {
 export default async function EmbeddingsPage() {
   const health = await api<HealthResponse>("/api/v1/health")
   const { projects } = await api<ProjectsResponse>("/api/v1/projects")
-  const statuses = await Promise.all(
-    projects.map(async (project) => {
-      try {
-        const { indexStatus } = await api<IndexStatusResponse>(`/api/v1/projects/${project.slug}/index-status`)
-        return { project, indexStatus }
-      } catch {
-        return { project, indexStatus: null }
-      }
-    }),
-  )
+  // One index-status call per project, but bounded concurrency: firing all
+  // of them at once would stampede Qdrant/DB on instances with many projects.
+  const statuses: Array<{ project: ProjectDto; indexStatus: IndexStatus | null }> = []
+  for (let i = 0; i < projects.length; i += 8) {
+    statuses.push(
+      ...(await Promise.all(
+        projects.slice(i, i + 8).map(async (project) => {
+          try {
+            const { indexStatus } = await api<IndexStatusResponse>(`/api/v1/projects/${project.slug}/index-status`)
+            return { project, indexStatus }
+          } catch {
+            return { project, indexStatus: null }
+          }
+        }),
+      )),
+    )
+  }
   const embedding = health.checks.embedding
 
   return (
@@ -46,7 +53,7 @@ export default async function EmbeddingsPage() {
         <CardContent>
           {!embedding.configured ? (
             <Alert>
-              <Loader2Icon className="size-4" />
+              <BoxesIcon className="size-4" />
               <AlertTitle>Not configured</AlertTitle>
               <AlertDescription>
                 Set <span className="font-mono">EMBEDDING_API_URL</span> and{" "}
@@ -112,7 +119,15 @@ export default async function EmbeddingsPage() {
                       {indexStatus?.embeddingDimensions ?? project.embedding.dimensions ?? "—"}
                     </TableCell>
                     <TableCell className="text-right tabular-nums">
-                      {indexStatus ? (indexStatus.vectors >= 0 ? formatNumber(indexStatus.vectors) : "—") : "—"}
+                      {indexStatus ? (
+                        indexStatus.vectors === null ? (
+                          <span className="text-muted-foreground" title="Vector store unreachable">unavailable</span>
+                        ) : (
+                          formatNumber(indexStatus.vectors)
+                        )
+                      ) : (
+                        "—"
+                      )}
                     </TableCell>
                     <TableCell>
                       <Badge variant={project.status === "error" ? "destructive" : project.status === "syncing" ? "default" : "outline"}>

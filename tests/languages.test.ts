@@ -31,6 +31,17 @@ describe("detectLanguage", () => {
     }
   });
 
+  it("matches dotless extensions (Dockerfile, Makefile) as whole filenames only", () => {
+    expect(detectLanguage("src/ImaginaryDockerfile").id).toBe("text");
+    expect(detectLanguage("docker/Dockerfile").id).toBe("dockerfile");
+    expect(detectLanguage("NotMakefile").id).toBe("text");
+  });
+
+  it("loads the ESM-entry grammars (c-sharp, css) without the package main", async () => {
+    expect(await LANGUAGES.csharp.loadGrammar()).toBeTruthy();
+    expect(await LANGUAGES.css.loadGrammar()).toBeTruthy();
+  });
+
   it("falls back to text for unknown extensions", () => {
     const detected = detectLanguage("assets/logo.xyz");
     expect(detected.id).toBe("text");
@@ -49,9 +60,7 @@ describe("fileCategory", () => {
     expect(fileCategory("src/orders/orders.spec.ts")).toBe("test");
     expect(fileCategory("test_orders.py")).toBe("test");
     expect(fileCategory("src/orders/orders_test.py")).toBe("test");
-    // ponytail: fileCategory inspects the basename only, so a __tests__
-    // directory segment is invisible here (dead regex branch in prod).
-    expect(fileCategory("src/__tests__/orders.ts")).toBe("code");
+    expect(fileCategory("src/__tests__/orders.ts")).toBe("test");
   });
 
   it("classifies documentation files", () => {

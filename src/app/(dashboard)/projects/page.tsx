@@ -4,7 +4,7 @@ import { NewProjectDialog } from "@/components/dashboard/new-project-dialog"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Badge } from "@/components/ui/badge"
 import { Card, CardContent } from "@/components/ui/card"
-import { FolderGit2Icon, FileCode2Icon, BracesIcon, BoxesIcon, CircleXIcon, GitBranchIcon, ExternalLinkIcon } from "lucide-react"
+import { FolderGit2Icon, FileCode2Icon, BracesIcon, BoxesIcon, ExternalLinkIcon } from "lucide-react"
 import type { ProjectDto } from "@/components/dashboard/types"
 import { formatNumber, formatRelative } from "@/components/dashboard/types"
 

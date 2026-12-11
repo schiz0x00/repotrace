@@ -12,6 +12,8 @@ import { Badge } from "@/components/ui/badge"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { SearchIcon, Loader2Icon, CodeXmlIcon } from "lucide-react"
+import type { SearchResponse } from "@/components/dashboard/types"
+import { getJson } from "@/components/dashboard/project-actions"
 
 const MODES = [
   { value: "hybrid", label: "Hybrid" },
@@ -25,35 +27,6 @@ interface ProjectBrief {
   name: string
 }
 
-interface ResultItem {
-  path: string
-  language: string
-  symbol: string | null
-  symbolKind: string | null
-  startLine: number
-  endLine: number
-  content: string
-  chunkType: string
-  hybridScore: number
-  provenance: string[]
-}
-
-interface SearchData {
-  items: ResultItem[]
-  tookMs: number
-  sources: { vector: number; lexical: number; symbol: number }
-  project: { name: string } | null
-}
-
-async function getJson<T>(path: string): Promise<T> {
-  const res = await fetch(path)
-  if (!res.ok) {
-    const json = await res.json().catch(() => null)
-    throw new Error((json as { error?: { message?: string } })?.error?.message ?? `Request failed (${res.status})`)
-  }
-  return res.json() as Promise<T>
-}
-
 export default function SearchPage() {
   return (
     <Suspense fallback={null}>
@@ -64,22 +37,47 @@ export default function SearchPage() {
 
 function SearchBody() {
   const searchParams = useSearchParams()
+  const projectParam = searchParams.get("project") ?? ""
   const [projects, setProjects] = React.useState<ProjectBrief[]>([])
-  const [project, setProject] = React.useState(searchParams.get("project") ?? "")
+  const [project, setProject] = React.useState(projectParam)
   const [query, setQuery] = React.useState("")
   const [mode, setMode] = React.useState("hybrid")
-  const [result, setResult] = React.useState<SearchData | null>(null)
+  const [result, setResult] = React.useState<SearchResponse | null>(null)
   const [loading, setLoading] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
+  const [projectsLoading, setProjectsLoading] = React.useState(true)
+  const [projectsError, setProjectsError] = React.useState<string | null>(null)
+  const runId = React.useRef(0)
 
   React.useEffect(() => {
-    void getJson<{ projects: ProjectBrief[] }>("/api/v1/projects")
+    let cancelled = false
+    getJson<{ projects: ProjectBrief[] }>("/api/v1/projects")
       .then(({ projects }) => {
+        if (cancelled) return
         setProjects(projects)
-        if (!project && projects.length > 0) setProject(projects[0].slug)
+        setProject((prev) => prev || projects[0]?.slug || "")
       })
-      .catch(() => {})
+      .catch((err: Error) => {
+        if (!cancelled) setProjectsError(err.message)
+      })
+      .finally(() => {
+        if (!cancelled) setProjectsLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
   }, [])
+
+  // The initial state above only captures the first ?project= value. A
+  // client-side navigation to /search?project=… while this page is already
+  // mounted (e.g. from the command palette) must reselect the project.
+  // Adjusting state during render (React's documented pattern for a changed
+  // input) avoids an effect-sync cascade.
+  const [lastProjectParam, setLastProjectParam] = React.useState(projectParam)
+  if (projectParam !== lastProjectParam) {
+    setLastProjectParam(projectParam)
+    if (projectParam) setProject(projectParam)
+  }
 
   const run = async () => {
     if (!project) {
@@ -87,16 +85,17 @@ function SearchBody() {
       return
     }
     if (!query.trim()) return
+    const id = ++runId.current
     setLoading(true)
     setError(null)
     try {
       const params = new URLSearchParams({ project, q: query, mode })
-      const data = await getJson<SearchData>(`/api/v1/search?${params}`)
-      setResult(data)
+      const data = await getJson<SearchResponse>(`/api/v1/search?${params}`)
+      if (runId.current === id) setResult(data)
     } catch (err) {
-      setError((err as Error).message)
+      if (runId.current === id) setError((err as Error).message)
     } finally {
-      setLoading(false)
+      if (runId.current === id) setLoading(false)
     }
   }
 
@@ -117,8 +116,8 @@ function SearchBody() {
         <div className="flex flex-col gap-1.5">
           <Label htmlFor="project">Project</Label>
           <Select value={project || null} onValueChange={(value) => setProject(value ?? "")}>
-            <SelectTrigger className="w-48!">
-              <SelectValue placeholder="Select a project" />
+            <SelectTrigger id="project" className="w-48!">
+              <SelectValue placeholder={projectsLoading ? "Loading projects…" : "Select a project"} />
             </SelectTrigger>
             <SelectContent>
               {projects.map((p) => (
@@ -132,7 +131,7 @@ function SearchBody() {
         <div className="flex flex-col gap-1.5">
           <Label htmlFor="mode">Mode</Label>
           <Select value={mode} onValueChange={(value) => setMode(value ?? "hybrid")}>
-            <SelectTrigger className="w-32!">
+            <SelectTrigger id="mode" className="w-32!">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -163,6 +162,12 @@ function SearchBody() {
         </div>
       </form>
 
+      {projectsError && (
+        <Alert variant="destructive">
+          <AlertDescription>Could not load projects: {projectsError}</AlertDescription>
+        </Alert>
+      )}
+
       {error && (
         <Alert variant="destructive">
           <AlertDescription>{error}</AlertDescription>
@@ -180,13 +185,22 @@ function SearchBody() {
             <Badge variant="ghost">{result.sources.lexical} lexical</Badge>
             <Badge variant="ghost">{result.sources.symbol} symbol</Badge>
           </div>
+          {result.warnings.length > 0 && (
+            <Alert>
+              <AlertDescription>
+                {result.warnings.map((warning) => (
+                  <div key={warning}>{warning}</div>
+                ))}
+              </AlertDescription>
+            </Alert>
+          )}
           {result.items.length === 0 && (
             <Alert>
               <AlertDescription>No matches. Try a different query or mode.</AlertDescription>
             </Alert>
           )}
           {result.items.map((item) => (
-            <Card key={`${item.path}:${item.startLine}`} size="sm">
+            <Card key={`${item.chunkId ?? ""}:${item.path}:${item.startLine}-${item.endLine}:${item.symbol ?? ""}`} size="sm">
               <CardContent className="flex flex-col gap-1.5!">
                 <div className="flex flex-wrap items-center gap-1.5 text-xs">
                   <span className="font-mono">{item.path}</span>
@@ -215,7 +229,7 @@ function SearchBody() {
         </div>
       )}
 
-      {!result && !error && projects.length === 0 && (
+      {!result && !error && !projectsLoading && !projectsError && projects.length === 0 && (
         <Card>
           <CardContent className="flex flex-col items-center gap-2 py-10 text-muted-foreground">
             <CodeXmlIcon className="size-6" />

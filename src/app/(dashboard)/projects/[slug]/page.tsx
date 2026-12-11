@@ -1,8 +1,8 @@
 import Link from "next/link"
+import { notFound } from "next/navigation"
 import { api } from "@/components/dashboard/data"
 import { ProjectActions } from "@/components/dashboard/project-actions"
 import { ProjectTabs } from "@/components/dashboard/project-tabs"
-import { Card, CardContent } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb"
 import { ExternalLinkIcon, GitBranchIcon } from "lucide-react"
@@ -27,13 +27,24 @@ interface WebhookResponse {
 
 export default async function ProjectDetailPage({ params }: { params: Promise<{ slug: string }> }) {
   const { slug } = await params
-  const [projectRes, statsRes, indexStatusRes, jobsRes, webhookRes] = await Promise.all([
-    api<{ project: ProjectDto }>(`/api/v1/projects/${slug}`),
-    api<StatsResponse>(`/api/v1/projects/${slug}/stats`),
-    api<IndexStatusResponse>(`/api/v1/projects/${slug}/index-status`),
-    api<JobsResponse>(`/api/v1/jobs?project=${slug}&limit=10`),
-    api<WebhookResponse>(`/api/v1/projects/${slug}/webhook`),
-  ])
+  const encodedSlug = encodeURIComponent(slug)
+  let projectRes: { project: ProjectDto }
+  let statsRes: StatsResponse
+  let indexStatusRes: IndexStatusResponse
+  let jobsRes: JobsResponse
+  let webhookRes: WebhookResponse
+  try {
+    ;[projectRes, statsRes, indexStatusRes, jobsRes, webhookRes] = await Promise.all([
+      api<{ project: ProjectDto }>(`/api/v1/projects/${encodedSlug}`),
+      api<StatsResponse>(`/api/v1/projects/${encodedSlug}/stats`),
+      api<IndexStatusResponse>(`/api/v1/projects/${encodedSlug}/index-status`),
+      api<JobsResponse>(`/api/v1/jobs?project=${encodedSlug}&limit=10`),
+      api<WebhookResponse>(`/api/v1/projects/${encodedSlug}/webhook`),
+    ])
+  } catch (error) {
+    if ((error as { status?: number }).status === 404) notFound()
+    throw error
+  }
 
   const project = projectRes.project
   const stats = statsRes.stats
@@ -91,6 +102,7 @@ export default async function ProjectDetailPage({ params }: { params: Promise<{ 
 
       <ProjectTabs
         slug={project.slug}
+        embedding={project.embedding}
         stats={stats}
         indexStatus={indexStatus}
         recentJobs={jobsRes.jobs}

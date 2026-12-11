@@ -1,5 +1,7 @@
 # Code Intelligence Platform — V1
 
+> **Status note:** This document is the original V1 design intent. Implementation status (what is built, partial, or still planned) is tracked in `docs/status.md`, which follows the code. Where this spec and the code disagree — for example the planned `reads_from`/`writes_to`/`routes_to` relationships in §11, or the tool list in §18 — `docs/status.md` and the code win. Example names (`OrderService`, `order-service`, etc.) are illustrative values for queries and payloads, not components of this codebase.
+
 ## 0. Objective
 
 Build a self-hosted, centralized code-intelligence platform whose sole purpose is to index multiple software repositories and provide fast, high-quality semantic, lexical, and structural code retrieval to AI coding agents.
@@ -472,6 +474,8 @@ reads_from
 writes_to
 ```
 
+Status: `calls`, `imports`, `extends`, and `implements` are implemented (tree-sitter extraction, name-based). `routes_to`, `reads_from`, and `writes_to` are **planned / not implemented** — see `docs/status.md`.
+
 The exact implementation may use Tree-sitter, language servers, compiler APIs, or other appropriate parsers.
 
 The architecture must not make semantic vector search responsible for exact code relationships.
@@ -672,7 +676,7 @@ Relevant tests:
 - pickup-expiry.test.ts
 
 Relevant documentation:
-- docs/ai/FLOWS.md
+- the project's documentation files (e.g. docs/*.md sections matching the query)
 
 Relevant relationships:
 - PickupReservation → OrderService
@@ -690,6 +694,7 @@ Implement MCP access.
 The MCP server must expose tools conceptually equivalent to:
 
 ```text
+list_projects
 search_code
 find_symbol
 find_references
@@ -699,7 +704,10 @@ search_docs
 get_file
 get_project
 get_index_status
+get_context
 ```
+
+(`list_projects` and `get_context` are implemented in addition to the original list above; the endpoint is streamable HTTP at `/mcp`, authenticated by API key only — see `docs/status.md`.)
 
 Example:
 
@@ -753,7 +761,6 @@ Projects
 
 Indexing
   Jobs
-  Queue
 
 Search
 
@@ -761,8 +768,11 @@ Embeddings
 
 System
   Health
+  Install
   Settings
 ```
+
+(Status: there is no separate Queue page — current queue counts are shown on the Overview and Health pages. The "Install" entry, which generates MCP client configuration, was added in implementation.)
 
 ## Overview
 
@@ -1017,6 +1027,8 @@ to potentially retrieve historical context.
 
 Do not make Git-history indexing mandatory for initial V1 indexing unless it is straightforward.
 
+Status: commit SHA, message, author, and timestamp **are stored** for the indexed range (or the tip commit on first index) in PostgreSQL. Searching commit history is **not implemented**.
+
 ---
 
 # 28. Security
@@ -1068,7 +1080,7 @@ dimensions
 batch size
 ```
 
-The administrator has chosen providers whose relevant embedding endpoints provide zero-data-retention according to their applicable policies.
+The administrator is responsible for choosing providers whose relevant embedding endpoints provide acceptable data-retention terms under their applicable policies; the platform cannot verify a provider's retention practices.
 
 Do not silently send source code to a different provider.
 
@@ -1170,8 +1182,6 @@ QDRANT_API_KEY
 BETTER_AUTH_SECRET
 BETTER_AUTH_URL
 
-GITHUB_CLIENT_ID
-GITHUB_CLIENT_SECRET
 GITHUB_WEBHOOK_SECRET
 
 EMBEDDING_PROVIDER

@@ -231,4 +231,99 @@ describe.runIf(run)("search: natural language, filters and degradation", () => {
       searchProject(degradedProjectId, "cancelled order", { mode: "semantic", limit: 5 }),
     ).rejects.toThrow(/Could not embed|Semantic|embedding/i);
   });
+
+  it("MCP get_index_status counts only vectors of the current embedding version", async () => {
+    const { POST: mcpPost } = await import("@/app/mcp/route");
+    const { prisma } = await import("@/lib/prisma");
+    const { generateApiKey } = await import("@/lib/api-keys");
+    const { collectionFor, countVectors, qdrant } = await import("@/lib/qdrant");
+    const { resolveEmbeddingConfig } = await import("@/lib/embedding/provider");
+
+    const project = await prisma().project.findUniqueOrThrow({ where: { id: projectId } });
+    const version = (await resolveEmbeddingConfig(projectId)).version;
+    const total = await countVectors(projectId);
+    expect(total).toBeGreaterThan(1);
+
+    // Move one point to a different embedding version, as a stale vector
+    // from a previous model would look. The filtered count must drop by
+    // one while the unfiltered total stays put.
+    const collection = collectionFor(projectId);
+    const { points } = await qdrant().scroll(collection, { limit: 1, with_payload: false });
+    expect(points).toHaveLength(1);
+    await qdrant().setPayload(collection, {
+      payload: { embedding_version: version + 1000 },
+      points: [points[0].id],
+      wait: true,
+    });
+    const filtered = await countVectors(projectId, version);
+    expect(filtered).toBe(total - 1);
+    expect(await countVectors(projectId)).toBe(total);
+
+    const key = generateApiKey();
+    const keyRow = await prisma().apiKey.create({
+      data: { name: `mcp-count-${randomSuffix()}`, keyPrefix: key.prefix, keyHash: key.hash, projectId },
+    });
+    try {
+      let nextId = 0;
+      const mcpCall = async (payload: unknown): Promise<Response> =>
+        mcpPost(
+          new Request("http://localhost/mcp", {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${key.plaintext}`,
+              "content-type": "application/json",
+              accept: "application/json, text/event-stream",
+            },
+            body: JSON.stringify(payload),
+          }),
+        );
+      const callTool = async (name: string, args: Record<string, unknown>): Promise<unknown> => {
+        const id = ++nextId;
+        const res = await mcpCall({
+          jsonrpc: "2.0",
+          id,
+          method: "tools/call",
+          params: { name, arguments: args },
+        });
+        expect(res.status).toBe(200);
+        const text = await res.text();
+        const messages = text
+          .split("\n")
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => JSON.parse(line.slice("data:".length).trim()) as Record<string, unknown>);
+        const result = messages.find((m) => m.id === id)?.result as
+          | { content?: Array<{ text?: string }> }
+          | undefined;
+        expect(result?.content?.[0]?.text).toBeTruthy();
+        return JSON.parse(result!.content![0].text!) as unknown;
+      };
+
+      const initRes = await mcpCall({
+        jsonrpc: "2.0",
+        id: 0,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "repotrace-test", version: "1.0.0" },
+        },
+      });
+      expect(initRes.status).toBe(200);
+      await initRes.text();
+      await mcpCall({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+      const status = (await callTool("get_index_status", {
+        project: project.slug,
+      })) as { vectors: number; embeddingVersion: number };
+      expect(status.embeddingVersion).toBe(version);
+      expect(status.vectors).toBe(filtered);
+
+      const info = (await callTool("get_project", { project: project.slug })) as {
+        indexStatus: { vectors: number };
+      };
+      expect(info.indexStatus.vectors).toBe(filtered);
+    } finally {
+      await prisma().apiKey.deleteMany({ where: { id: keyRow.id } });
+    }
+  });
 });

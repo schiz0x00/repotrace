@@ -95,6 +95,8 @@ describe("parseEnv REPO_CREDENTIALS_KEY", () => {
 describe("parseEnv derived booleans", () => {
   it("derives USE_SECURE_COOKIES from the BETTER_AUTH_URL scheme", () => {
     expect(parseEnv(base({ BETTER_AUTH_URL: "https://example.com" })).USE_SECURE_COOKIES).toBe(true);
+    // URL schemes are case-insensitive; an uppercase HTTPS must still count.
+    expect(parseEnv(base({ BETTER_AUTH_URL: "HTTPS://example.com" })).USE_SECURE_COOKIES).toBe(true);
     expect(parseEnv(base({ BETTER_AUTH_URL: "http://localhost:3000" })).USE_SECURE_COOKIES).toBe(false);
   });
 

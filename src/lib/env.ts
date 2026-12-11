@@ -117,7 +117,9 @@ export function parseEnv(source: Record<string, string | undefined>): Env {
   const data = parsed.data;
   return {
     ...data,
-    USE_SECURE_COOKIES: data.USE_SECURE_COOKIES ?? data.BETTER_AUTH_URL.startsWith("https://"),
+    // Parse rather than prefix-match: URL schemes are case-insensitive, so
+    // "HTTPS://…" must still derive secure cookies.
+    USE_SECURE_COOKIES: data.USE_SECURE_COOKIES ?? new URL(data.BETTER_AUTH_URL).protocol === "https:",
     ALLOW_LOCAL_REPOS: data.ALLOW_LOCAL_REPOS ?? data.NODE_ENV !== "production",
   };
 }

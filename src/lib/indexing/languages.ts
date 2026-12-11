@@ -33,30 +33,37 @@ export interface LanguageDefinition {
 }
 
 /**
+ * Packages whose ESM entry point must be named explicitly: their `main`
+ * field ("bindings/node", no extension) triggers DEP0151 deprecation
+ * warnings on ESM import in Node 24.
+ */
+const EXPLICIT_GRAMMAR_ENTRIES: Record<string, string> = {
+  "tree-sitter-c-sharp": "tree-sitter-c-sharp/bindings/node/index.js",
+  "tree-sitter-css": "tree-sitter-css/bindings/node/index.js",
+};
+
+/**
  * Loads a grammar module and unwraps its exports. CJS packages surface as
  * { default: exports } under ESM dynamic import; some grammars export named
  * languages (typescript -> { typescript, tsx }) while others export the
  * language directly or as default.language.
  */
-async function loadGrammarModule(
-  pkg: string,
-  named?: string[],
-  isEsm?: boolean,
-): Promise<unknown> {
-  const mod = (await import(pkg)) as Record<string, unknown>
-  const exports_ = (mod.default ?? mod) as Record<string, unknown>
+async function loadGrammarModule(pkg: string, named?: string[]): Promise<unknown> {
+  const mod = (await import(EXPLICIT_GRAMMAR_ENTRIES[pkg] ?? pkg)) as Record<string, unknown>;
+  const exports_ = (mod.default ?? mod) as Record<string, unknown>;
   if (named) {
     for (const name of named) {
       const candidate = exports_[name] ?? (exports_.default as Record<string, unknown> | undefined)?.[name];
       if (candidate) return candidate;
     }
-    return undefined;
+    // Grammars that export the Language object directly (module.exports = Language).
+    return exports_;
   }
   // The default export IS the Language object for both the legacy bindings
   // (module.exports = Language) and the 0.25-style bindings that also carry a
   // `.language` namespace property which is NOT a Language (passing it to
   // Parser.setLanguage throws).
-  return exports_ ?? undefined;
+  return exports_;
 }
 
 const grammarModules: Record<string, () => Promise<unknown> | unknown> = {
@@ -69,12 +76,12 @@ const grammarModules: Record<string, () => Promise<unknown> | unknown> = {
   java: () => loadGrammarModule("tree-sitter-java", ["java"]),
   c: () => loadGrammarModule("tree-sitter-c", ["c"]),
   cpp: () => loadGrammarModule("tree-sitter-cpp", ["cpp"]),
-  csharp: () => loadGrammarModule("tree-sitter-c-sharp", undefined, true),
+  csharp: () => loadGrammarModule("tree-sitter-c-sharp"),
   php: () => loadGrammarModule("tree-sitter-php", ["php"]),
   ruby: () => loadGrammarModule("tree-sitter-ruby", ["ruby"]),
   bash: () => loadGrammarModule("tree-sitter-bash", ["bash"]),
   json: () => loadGrammarModule("tree-sitter-json", ["json"]),
-  css: () => loadGrammarModule("tree-sitter-css", undefined, true),
+  css: () => loadGrammarModule("tree-sitter-css"),
   html: () => loadGrammarModule("tree-sitter-html", ["html"]),
 };
 
@@ -88,11 +95,13 @@ const tsDeclarations: Record<string, SymbolKind> = {
   generator_function_declaration: "function",
   method_definition: "method",
   method_signature: "method",
+  abstract_method_signature: "method",
   function_signature: "function",
   lexical_declaration: "constant",
   variable_declaration: "constant",
   public_field_definition: "constant",
   module: "module",
+  internal_module: "module",
   namespace_declaration: "module",
 };
 
@@ -340,11 +349,6 @@ export const LANGUAGES: Record<string, LanguageDefinition> = {
   },
 };
 
-/** All language entries including alias-style entries (tsx etc.). */
-export function allLanguages(): LanguageDefinition[] {
-  return Object.values(LANGUAGES);
-}
-
 /** Languages with full AST/symbol support. */
 export function astLanguages(): string[] {
   return Object.values(LANGUAGES)
@@ -363,7 +367,9 @@ export interface DetectedLanguage {
 export function detectLanguage(path: string): DetectedLanguage {
   const basename = path.split("/").pop() ?? path;
   for (const def of Object.values(LANGUAGES)) {
-    if (def.extensions.some((ext) => basename.endsWith(ext))) {
+    // Dotless extensions are whole filenames (Dockerfile, Makefile): suffix
+    // matching would also claim e.g. "ImaginaryDockerfile".
+    if (def.extensions.some((ext) => (ext.startsWith(".") ? basename.endsWith(ext) : basename === ext))) {
       return { id: def.id, definition: def, supportsAst: !!def.declarations };
     }
   }
@@ -374,10 +380,15 @@ export function detectLanguage(path: string): DetectedLanguage {
   };
 }
 
+export type FileCategory = "code" | "test" | "documentation" | "configuration";
+
 /** Classifies a file by path: code, test, documentation, or configuration. */
-export function fileCategory(path: string): "code" | "test" | "documentation" | "configuration" {
+export function fileCategory(path: string): FileCategory {
   const base = path.split("/").pop() ?? path;
-  if (/\.(test|spec)\.[a-z0-9]+$|_test\.[a-z0-9]+$|\.tests?\.[a-z0-9]+$|^test_|__tests__|_test\.py$|\.test\.|\.spec\./.test(base)) {
+  if (
+    /\.(test|spec)\.[a-z0-9]+$|_test\.[a-z0-9]+$|\.tests?\.[a-z0-9]+$|^test_|_test\.py$|\.test\.|\.spec\./.test(base) ||
+    /(^|\/)__tests__(\/|$)/.test(path)
+  ) {
     return "test";
   }
   if (/\.(md|mdx|markdown|rst|txt|adoc)$/.test(base) || /^docs?\//.test(path)) {

@@ -1,9 +1,11 @@
-import Parser from "tree-sitter";
+import type Parser from "tree-sitter";
 import type { Language } from "tree-sitter";
-import { LANGUAGES, detectLanguage, fileCategory, type SymbolKind } from "@/lib/indexing/languages";
+import { LANGUAGES, detectLanguage, fileCategory, type FileCategory, type SymbolKind } from "@/lib/indexing/languages";
 import type { ChunkType } from "@/generated/prisma/enums";
 
 export interface ParsedSymbol {
+  /** True only for the synthesized file-level symbol (see createFileSymbol). */
+  isFileSymbol?: boolean;
   name: string;
   qualifiedName: string;
   kind: SymbolKind;
@@ -17,8 +19,10 @@ export interface ParsedSymbol {
 }
 
 export interface ParsedChunk {
-  /** Qualified symbol name when this chunk is a symbol body, else null. */
+  /** Qualified symbol name when this chunk is (part of) a symbol body, else null. */
   symbolName: string | null;
+  /** Index into {@link ParsedFile.symbols} of the owning symbol, else null. */
+  symbolIndex: number | null;
   kind: string;
   startLine: number;
   endLine: number;
@@ -30,18 +34,23 @@ export interface ParsedFile {
   language: string;
   symbols: ParsedSymbol[];
   chunks: ParsedChunk[];
-  /** Non-fatal parse note; indexing continues with fallback chunking. */
+  /** Non-fatal parse note; indexing continued with fallback chunking. */
   error: string | null;
 }
 
+/** Upper bounds for one chunk, so no embedding request outgrows the model. */
 export const MAX_CHUNK_LINES = 150;
+export const MAX_CHUNK_CHARS = 24_000;
 
-interface DeclNode {
+/** tree-sitter reads input through a callback in slices of this size. */
+const PARSE_SLICE = 16 * 1024;
+
+interface Decl {
   node: Parser.SyntaxNode;
   kind: SymbolKind;
   name: string;
   qualifiedName: string;
-  parentName: string | null;
+  parent: Decl | null;
   startLine: number;
   endLine: number;
 }
@@ -50,239 +59,345 @@ const NAME_NODE_TYPES = new Set([
   "identifier",
   "property_identifier",
   "type_identifier",
+  "field_identifier",
+  "constant",
   "name",
-  "function_name",
-  "method_name",
-  "class_name",
-  "interface_name",
-  "enum_name",
-  "struct_name",
-  "module_name",
-  "constant_name",
+  "word",
   "variable_name",
-  "statement_identifier",
 ]);
+
+/** Containers that do not count as a scope between a declaration and the file. */
+const TRANSPARENT_PARENTS = new Set([
+  "export_statement",
+  "decorated_definition",
+  "ambient_declaration",
+  "declaration_list",
+]);
+
+const TOP_LEVEL_TYPES = new Set(["program", "module", "translation_unit", "source_file", "compilation_unit"]);
+
+const FUNCTION_VALUE_TYPES = new Set(["arrow_function", "function_expression", "function", "generator_function"]);
+
+/** Node types that declare a signature without a body (overloads, abstract methods). */
+const SIGNATURE_NODE_TYPES = new Set(["method_signature", "function_signature", "abstract_method_signature"]);
+
+const CLASS_LIKE: ReadonlySet<SymbolKind> = new Set<SymbolKind>(["class", "interface"]);
 
 /** Resolved grammars, populated by {@link preloadGrammars} before parsing. */
 const grammarCache = new Map<string, Language>();
+let preload: Promise<void> | null = null;
+
+/**
+ * The tree-sitter runtime constructor, loaded lazily by
+ * {@link preloadGrammars}. A static import would fail module load before any
+ * error handling could explain a broken native binding (e.g. a prebuild
+ * needing a newer libstdc++ than the host provides).
+ */
+let ParserCtor: typeof Parser | null = null;
+let treeSitterLoadError: string | null = null;
+
+/** Thrown when the tree-sitter native binding itself cannot load. */
+export class TreeSitterUnavailableError extends Error {
+  constructor(detail: string) {
+    super(
+      `tree-sitter failed to load (${detail}). Rebuild the native bindings from source ` +
+        `(npm rebuild tree-sitter tree-sitter-*) or run on a system whose libstdc++ ` +
+        `provides GLIBCXX_3.4.31 or newer (Debian trixie+).`,
+    );
+    this.name = "TreeSitterUnavailableError";
+  }
+}
+
+/**
+ * Loads the tree-sitter runtime and every available grammar once. Must be
+ * awaited before {@link parseFile}. Individual grammar failures degrade that
+ * language to block chunking; a failure to load the tree-sitter binding
+ * itself throws {@link TreeSitterUnavailableError} so the worker refuses to
+ * start instead of silently indexing everything without AST support.
+ */
+export function preloadGrammars(): Promise<void> {
+  preload ??= (async () => {
+    try {
+      const mod = (await import("tree-sitter")) as { default?: typeof Parser };
+      ParserCtor = mod.default ?? (mod as unknown as typeof Parser);
+    } catch (err) {
+      treeSitterLoadError = (err as Error).message;
+      throw new TreeSitterUnavailableError(treeSitterLoadError);
+    }
+    await Promise.all(
+      Object.entries(LANGUAGES).map(async ([id, def]) => {
+        try {
+          const loaded = await def.loadGrammar();
+          if (loaded) grammarCache.set(id, loaded as Language);
+        } catch {
+          // Language stays unavailable; files fall back to block chunking.
+        }
+      }),
+    );
+  })();
+  return preload;
+}
 
 /**
  * Parses a file with tree-sitter, extracting symbols (declarations),
- * relationships (calls, imports) and semantic chunks. Falls back to plain
- * block chunking when the language lacks AST support or parsing fails —
- * a malformed file never aborts an indexing job.
+ * relationships (calls, imports, heritage) and semantic chunks. Falls back
+ * to plain block chunking when the language lacks AST support or parsing
+ * fails — a malformed file never aborts an indexing job.
  */
 export function parseFile(path: string, content: string): ParsedFile {
-  const { id, supportsAst } = detectLanguage(path);
+  const { id, supportsAst, definition: def } = detectLanguage(path);
   const category = fileCategory(path);
 
-  if (!supportsAst || id === "markdown") {
-    if (id === "markdown") return parseMarkdown(path, content);
-    return {
-      language: id,
-      symbols: [],
-      chunks: fallbackChunks(content, category),
-      error: null,
-    };
-  }
+  if (id === "markdown") return parseMarkdown(path, content);
+  const fallback = (error: string | null): ParsedFile => ({
+    language: id,
+    symbols: [],
+    chunks: fallbackChunks(content, category),
+    error,
+  });
+  if (!supportsAst) return fallback(null);
 
-  const grammar = grammarCache.get(id);
-  if (!grammar) {
-    return {
-      language: id,
-      symbols: [],
-      chunks: fallbackChunks(content, category),
-      error: `No tree-sitter grammar for language "${id}"`,
-    };
+  if (!ParserCtor) {
+    return fallback(
+      treeSitterLoadError
+        ? `tree-sitter failed to load: ${treeSitterLoadError}`
+        : "tree-sitter grammars are not loaded yet (preloadGrammars was not awaited)",
+    );
   }
+  const grammar = grammarCache.get(id);
+  if (!grammar) return fallback(`No tree-sitter grammar loaded for language "${id}"`);
 
   let tree: Parser.Tree;
   try {
-    const parser = new Parser();
+    const parser = new ParserCtor();
     parser.setLanguage(grammar);
-    tree = parser.parse(content);
+    // A callback input has no size limit (string input is capped at 32 KiB).
+    tree = parser.parse((index) => content.slice(index, index + PARSE_SLICE));
   } catch (err) {
-    throw new Error(`Parse failed for ${path}: ${(err as Error).message}`);
+    return fallback(`Parse failed: ${(err as Error).message}`);
   }
 
-  const { definition: def } = detectLanguage(path);
   const declarations = def.declarations ?? {};
-
-  // 1. Collect declaration nodes (iterative walk; trees can be deep).
-  const declNodes: DeclNode[] = [];
-  const ancestorDecl = new Map<Parser.SyntaxNode, DeclNode>();
-  const TOP_LEVEL_TYPES = new Set(["program", "module", "translation_unit", "source_file", "body"]);
-  const stack: Parser.SyntaxNode[] = [tree.rootNode];
-  while (stack.length) {
-    const node = stack.pop()!;
-    if (declarations[node.type]) {
-      const kind = declarations[node.type];
-      // Constants (const/var/let) only count as symbols at module scope —
-      // every local variable would otherwise flood the symbol index.
-      const isConstant = kind === "constant";
-      if (!isConstant || (node.parent && TOP_LEVEL_TYPES.has(node.parent.type))) {
-        const name = extractName(node);
-        const parent = nearestAncestor(node, ancestorDecl);
-        declNodes.push({
-          node,
-          kind,
-          name,
-          qualifiedName: parent ? `${parent.qualifiedName}.${name}` : name,
-          parentName: parent ? parent.qualifiedName : null,
-          startLine: node.startPosition.row + 1,
-          endLine: node.endPosition.row + 1,
-        });
-      }
-      ancestorDecl.set(node, {
-        node,
-        kind,
-        name: extractName(node),
-        qualifiedName: extractName(node),
-        parentName: null,
-        startLine: node.startPosition.row + 1,
-        endLine: node.endPosition.row + 1,
-      });
-    }
-    for (const child of node.children) stack.push(child);
-  }
-  declNodes.sort((a, b) => a.startLine - b.startLine);
-
-  // 2. Calls + imports per declaration, plus a synthesized file module symbol
-  //    carrying file-level calls/imports (route registrations, top-level uses).
-  const callsByDecl = new Map<Parser.SyntaxNode, string[]>();
-  const importsByDecl = new Map<Parser.SyntaxNode, string[]>();
   const callTypes = new Set<string>(def.callNodeTypes ?? []);
   const importTypes = new Set<string>(def.importNodeTypes ?? []);
-  for (const d of declNodes) {
-    const calls: string[] = [];
-    const imports: string[] = [];
-    collectRelations(d.node, callTypes, importTypes, calls, imports, path);
-    callsByDecl.set(d.node, calls);
-    importsByDecl.set(d.node, imports);
+
+  // 1. Collect declarations (iterative pre-order walk; trees can be deep).
+  let decls: Decl[] = [];
+  const declNodeIds = new Set<number>();
+  const stack: Array<{ node: Parser.SyntaxNode; parent: Decl | null }> = [{ node: tree.rootNode, parent: null }];
+  while (stack.length) {
+    const { node, parent } = stack.pop()!;
+    let scope = parent;
+    const declared = declarations[node.type];
+    // The decorated wrapper is the declaration; skip the definition inside.
+    if (declared && node.parent?.type !== "decorated_definition") {
+      const decl = toDecl(node, declared, parent);
+      if (decl) {
+        decls.push(decl);
+        declNodeIds.add(node.id);
+        scope = decl;
+      }
+    }
+    for (let i = node.childCount - 1; i >= 0; i--) {
+      const child = node.child(i);
+      if (child) stack.push({ node: child, parent: scope });
+    }
   }
 
-  const fileCalls: string[] = [];
-  const fileImports: string[] = [];
-  collectFileLevelRelations(tree.rootNode, declNodes, callTypes, importTypes, fileCalls, fileImports, path);
-  const fileSymbol = createFileSymbol(path, fileCalls, fileImports);
+  // Rust `impl T` scopes its methods under T. When T is also declared in this
+  // file the impl would be a second "T" symbol (kind module) shadowing the
+  // type: drop it and reparent its methods onto the type declaration.
+  for (const d of [...decls]) {
+    if (d.node.type !== "impl_item") continue;
+    const typeDecl = decls.find((o) => o !== d && o.qualifiedName === d.qualifiedName && o.kind === "class");
+    if (!typeDecl) continue;
+    for (const child of decls) {
+      if (child.parent === d) {
+        child.parent = typeDecl;
+        if (child.kind === "function") child.kind = "method";
+      }
+    }
+    decls.splice(decls.indexOf(d), 1);
+  }
 
-  // 3. Symbols.
-  const symbols: ParsedSymbol[] = [
-    ...(fileSymbol ? [fileSymbol] : []),
-    ...declNodes.map((d) => ({
+  // Go methods are top-level declarations whose receiver names the owning
+  // type: `func (t T) M()` is T.M, not a free function M.
+  for (const d of decls) {
+    if (d.node.type !== "method_declaration" || d.parent) continue;
+    const receiver = goReceiverType(d.node);
+    if (!receiver) continue;
+    const owner = decls.find((o) => o !== d && o.name === receiver && (o.kind === "class" || o.kind === "type"));
+    if (!owner) continue;
+    d.parent = owner;
+  }
+
+  // Recompute qualified names from parent chains (reparenting above changed
+  // some), then drop signature-only declarations that an implementation in
+  // this file supersedes (TS overloads): the signature symbol would carry
+  // empty calls and shadow the real one in name lookups.
+  for (const d of decls) {
+    let qualified = d.name;
+    let parent = d.parent;
+    for (let depth = 0; parent && depth < 32; depth++) {
+      qualified = `${parent.name}.${qualified}`;
+      parent = parent.parent;
+    }
+    d.qualifiedName = qualified;
+  }
+  const implemented = new Set(
+    decls.filter((d) => !SIGNATURE_NODE_TYPES.has(d.node.type)).map((d) => d.qualifiedName),
+  );
+  decls = decls.filter((d) => !SIGNATURE_NODE_TYPES.has(d.node.type) || !implemented.has(d.qualifiedName));
+
+  decls.sort((a, b) => a.startLine - b.startLine || b.endLine - a.endLine);
+
+  // 2. Symbols: a synthesized module symbol carries file-level calls/imports
+  //    (route registrations, top-level uses), then one per declaration.
+  const fileRelations = collectRelations(tree.rootNode, callTypes, importTypes, def.id, declNodeIds);
+  const fileSymbol = createFileSymbol(path, fileRelations.calls, fileRelations.imports);
+  const symbols: ParsedSymbol[] = fileSymbol ? [fileSymbol] : [];
+  const symbolIndexOf = new Map<Decl, number>();
+  for (const d of decls) {
+    const relations = collectRelations(d.node, callTypes, importTypes, def.id);
+    const heritage = extractHeritage(d.node);
+    symbolIndexOf.set(d, symbols.length);
+    symbols.push({
       name: d.name,
       qualifiedName: d.qualifiedName,
       kind: d.kind,
       startLine: d.startLine,
       endLine: d.endLine,
-      parentName: d.parentName,
-      calls: callsByDecl.get(d.node) ?? [],
-      imports: importsByDecl.get(d.node) ?? [],
-      extends: extractHeritage(d.node, def.id),
-      implements: [],
-    })),
-  ];
-
-  // 4. Chunks: one per declaration + gap blocks for top-level code.
-  const lines = content.split("\n");
-  const chunks: ParsedChunk[] = [];
-  let cursor = 0;
-  for (const d of declNodes) {
-    if (d.startLine - 1 > cursor) {
-      chunks.push(...blockChunks(lines, cursor, d.startLine - 2, null, "module", category));
-    }
-    chunks.push({
-      symbolName: d.qualifiedName,
-      kind: d.kind,
-      startLine: d.startLine,
-      endLine: d.endLine,
-      content: lines.slice(d.startLine - 1, d.endLine).join("\n"),
-      chunkType: category === "test" ? "test" : "code",
+      parentName: d.parent?.qualifiedName ?? null,
+      calls: relations.calls,
+      imports: relations.imports,
+      extends: heritage.extends,
+      implements: heritage.implements,
     });
-    cursor = d.endLine;
+  }
+
+  // 3. Chunks: one per declaration + gap blocks for code between them.
+  const lines = content.split("\n");
+  const codeType: ChunkType = category === "test" ? "test" : "code";
+  const chunks: ParsedChunk[] = [];
+  let cursor = 0; // first line (0-based) not yet covered by any chunk
+  for (const d of decls) {
+    if (d.startLine - 1 > cursor) {
+      chunks.push(...blockChunks(lines, cursor, d.startLine - 2, null, null, "module", category));
+    }
+    chunks.push(
+      ...blockChunks(lines, d.startLine - 1, d.endLine - 1, d.qualifiedName, symbolIndexOf.get(d)!, d.kind, category).map(
+        (c) => ({ ...c, chunkType: codeType }),
+      ),
+    );
+    // Nested declarations end before their parent; never move backwards.
+    cursor = Math.max(cursor, d.endLine);
   }
   if (cursor < lines.length) {
-    chunks.push(...blockChunks(lines, cursor, lines.length - 1, null, "module", category));
-  }
-  if (chunks.length === 0 && content.trim()) {
-    chunks.push(...fallbackChunks(content, category));
-  }
-  const nonEmpty = chunks.filter((c) => c.content.trim().length > 0);
-  if (nonEmpty.length === 0 && chunks.length > 0) {
-    // Keep at least one chunk per file so the file stays retrievable.
-    chunks[0].content = content;
-    return { language: id, symbols, chunks, error: null };
+    chunks.push(...blockChunks(lines, cursor, lines.length - 1, null, null, "module", category));
   }
 
-  return { language: id, symbols, chunks: nonEmpty, error: null };
+  return { language: id, symbols, chunks: finalizeChunks(chunks), error: null };
 }
 
-/** Preloads every available grammar (used by the worker before a batch). */
-export async function preloadGrammars(): Promise<void> {
-  await Promise.all(
-    Object.entries(LANGUAGES).map(async ([id, def]) => {
-      try {
-        const loaded = await def.loadGrammar();
-        if (loaded) grammarCache.set(id, loaded as Language);
-      } catch {
-        // Language stays unavailable; files fall back to block chunking.
-      }
-    }),
-  );
+function toDecl(node: Parser.SyntaxNode, declared: SymbolKind, parent: Decl | null): Decl | null {
+  let kind = declared;
+  const target = node.type === "decorated_definition" ? (node.childForFieldName("definition") ?? node) : node;
+  if (target.type === "class_definition") kind = "class";
+
+  if (kind === "constant") {
+    // Only module-scope constants are symbols — every local variable would
+    // otherwise flood the index. `const f = () => {}` is a function.
+    if (!isModuleScope(node)) return null;
+    if (declaratorValue(node) && FUNCTION_VALUE_TYPES.has(declaratorValue(node)!.type)) kind = "function";
+    // C/C++ function prototypes are `declaration` nodes with a function declarator.
+    else if (hasFunctionDeclarator(node)) kind = "function";
+  }
+  if (kind === "function" && parent && CLASS_LIKE.has(parent.kind)) kind = "method";
+
+  const name = extractName(target);
+  if (!name) return null;
+  return {
+    node,
+    kind,
+    name,
+    qualifiedName: parent ? `${parent.qualifiedName}.${name}` : name,
+    parent,
+    startLine: node.startPosition.row + 1,
+    endLine: node.endPosition.row + 1,
+  };
 }
 
-function nearestAncestor(
-  node: Parser.SyntaxNode,
-  map: Map<Parser.SyntaxNode, DeclNode>,
-): DeclNode | null {
+function isModuleScope(node: Parser.SyntaxNode): boolean {
   let parent = node.parent;
-  while (parent) {
-    const found = map.get(parent);
-    if (found) return found;
-    parent = parent.parent;
+  while (parent && TRANSPARENT_PARENTS.has(parent.type)) parent = parent.parent;
+  return !!parent && TOP_LEVEL_TYPES.has(parent.type);
+}
+
+/** The owning type name of a Go method receiver: `(t *T[P])` -> `T`. */
+function goReceiverType(node: Parser.SyntaxNode): string | null {
+  const receiver = node.childForFieldName("receiver");
+  if (!receiver) return null;
+  const parts = receiver.text.replace(/^\(/, "").replace(/\)$/, "").trim().split(/\s+/);
+  const last = parts[parts.length - 1] ?? "";
+  return last.replace(/^\*/, "").match(/^[A-Za-z_]\w*/)?.[0] ?? null;
+}
+
+/** True when a declaration's declarator chain contains a function declarator (C/C++ prototypes). */
+function hasFunctionDeclarator(node: Parser.SyntaxNode): boolean {
+  let declarator = node.childForFieldName("declarator");
+  for (let depth = 0; declarator && depth < 6; depth++) {
+    if (declarator.type === "function_declarator") return true;
+    declarator = declarator.childForFieldName("declarator") ?? declarator.childForFieldName("name");
+  }
+  return node.namedChildren.some((c) => c.type === "function_declarator");
+}
+
+function declaratorValue(node: Parser.SyntaxNode): Parser.SyntaxNode | null {
+  for (const child of node.namedChildren) {
+    if (child.type === "variable_declarator") return child.childForFieldName("value");
   }
   return null;
 }
 
-function extractName(node: Parser.SyntaxNode): string {
+/** The declared name of a node, or null when it has none (anonymous). */
+function extractName(node: Parser.SyntaxNode): string | null {
   const byField = node.childForFieldName("name");
   if (byField) return cleanName(byField.text);
   // `const x = <expr>` — the declared name sits on the variable declarator,
   // not the declaration (the value expression must not leak into the name).
-  if (node.type === "variable_declaration" || node.type === "lexical_declaration") {
-    for (const child of node.namedChildren) {
-      if (child.type === "variable_declarator") {
-        const n = child.childForFieldName("name");
-        if (n) return cleanName(n.text);
-      }
+  for (const child of node.namedChildren) {
+    if (child.type === "variable_declarator") {
+      const n = child.childForFieldName("name");
+      if (n) return cleanName(n.text);
     }
   }
-  // Arrow functions / function expressions: the name lives on the
-  // enclosing variable declarator.
-  const parent = node.parent;
-  if (
-    parent &&
-    (parent.type === "variable_declarator" || parent.type === "assignment_expression" || parent.type === "expression_statement")
-  ) {
-    const lhs = parent.childForFieldName("name") ?? parent.childForFieldName("left");
-    if (lhs && lhs.type !== node.type) return cleanName(lhs.text);
+  // Rust `impl Type` / `impl Trait for Type`.
+  const implType = node.type === "impl_item" ? node.childForFieldName("type") : null;
+  if (implType) return cleanName(implType.text);
+  // C-family: the name is nested inside the declarator chain.
+  let declarator = node.childForFieldName("declarator");
+  for (let depth = 0; declarator && depth < 6; depth++) {
+    if (NAME_NODE_TYPES.has(declarator.type)) return cleanName(declarator.text);
+    declarator = declarator.childForFieldName("declarator") ?? declarator.childForFieldName("name");
   }
-  // Search a shallow window of named descendants for a name-like node.
-  const stack: Parser.SyntaxNode[] = [...node.namedChildren];
-  let depth = 0;
-  while (stack.length && depth < 6) {
-    const current = stack.pop()!;
-    if (NAME_NODE_TYPES.has(current.type) && current.text.length < 200) {
-      return cleanName(current.text);
-    }
-    depth += 1;
-    for (const c of current.namedChildren.slice(0, 12)) stack.push(c);
+  // Last resort: the first name-like node close to the declaration.
+  const queue: Parser.SyntaxNode[] = [...node.namedChildren];
+  for (let visited = 0; queue.length && visited < 24; visited++) {
+    const current = queue.shift()!;
+    if (NAME_NODE_TYPES.has(current.type) && current.text.length < 200) return cleanName(current.text);
+    queue.push(...current.namedChildren.slice(0, 8));
   }
-  return "<anonymous>";
+  return null;
 }
 
-function cleanName(text: string): string {
-  return text.replace(/["'`]/g, "").split(".").pop() ?? "<anonymous>";
+function cleanName(text: string): string | null {
+  const name = text
+    .replace(/["'`]/g, "")
+    .replace(/<.*$/s, "")
+    .trim()
+    .split(/[.:]+/)
+    .pop();
+  return name && /^[^\s(){}]+$/.test(name) && name.length < 200 ? name : null;
 }
 
 /**
@@ -290,14 +405,11 @@ function cleanName(text: string): string {
  * calls/imports. Gives file-level relationships (e.g. route registrations,
  * global imports) a home in the structural index.
  */
-function createFileSymbol(
-  path: string,
-  calls: string[],
-  imports: string[],
-): ParsedSymbol | null {
+function createFileSymbol(path: string, calls: string[], imports: string[]): ParsedSymbol | null {
   if (calls.length === 0 && imports.length === 0) return null;
   const name = path.split("/").pop() ?? path;
   return {
+    isFileSymbol: true,
     name,
     qualifiedName: name,
     kind: "module",
@@ -311,120 +423,142 @@ function createFileSymbol(
   };
 }
 
-function collectRelations(
-  node: Parser.SyntaxNode,
-  callTypes: Set<string>,
-  importTypes: Set<string>,
-  calls: string[],
-  imports: string[],
-  path: string,
-): void {
-  const stack: Parser.SyntaxNode[] = [node];
-  while (stack.length) {
-    const current = stack.pop()!;
-    if (callTypes.has(current.type)) {
-      const fn = current.childForFieldName("function") ?? current.childForFieldName("method");
-      if (fn) {
-        calls.push(cleanCallName(fn.text));
-      } else {
-        calls.push(cleanCallName(current.text.replace(/\(.*/, "")));
-      }
-    }
-    if (importTypes.has(current.type)) {
-      const mod = importModuleFrom(current.text, path);
-      if (mod) imports.push(mod);
-    }
-    for (const child of current.children) stack.push(child);
-  }
-}
-
-function cleanCallName(text: string): string {
-  return text.replace(/\(.*$/, "").trim();
-}
-
 /**
- * Walks top-level nodes only: subtrees belonging to a declaration are pruned,
- * so file-level (module-scope) calls/imports are collected without double
- * counting what the declarations already recorded.
+ * Collects call targets and imported modules under `root`. Subtrees rooted
+ * at a node in `skip` are pruned — used to gather file-level relations
+ * without double counting what declarations already recorded.
  */
-function collectFileLevelRelations(
+function collectRelations(
   root: Parser.SyntaxNode,
-  declNodes: DeclNode[],
   callTypes: Set<string>,
   importTypes: Set<string>,
-  calls: string[],
-  imports: string[],
-  path: string,
-): void {
-  const declRanges = declNodes.map((d) => [d.node.startIndex, d.node.endIndex] as const);
+  languageId: string,
+  skip?: Set<number>,
+): { calls: string[]; imports: string[] } {
+  const calls = new Set<string>();
+  const imports = new Set<string>();
   const stack: Parser.SyntaxNode[] = [root];
   while (stack.length) {
     const current = stack.pop()!;
-    if (declRanges.some(([start, end]) => current.startIndex >= start && current.endIndex <= end)) {
-      continue;
-    }
+    if (skip?.has(current.id)) continue;
     if (callTypes.has(current.type)) {
-      const fn = current.childForFieldName("function") ?? current.childForFieldName("method");
-      calls.push(fn ? cleanCallName(fn.text) : cleanCallName(current.text.replace(/\(.*/, "")));
+      const fn =
+        current.childForFieldName("function") ??
+        current.childForFieldName("method") ??
+        current.childForFieldName("constructor") ??
+        current.childForFieldName("name");
+      const name = cleanCallName(fn ? fn.text : current.text);
+      if (name) calls.add(name);
     }
     if (importTypes.has(current.type)) {
-      const mod = importModuleFrom(current.text, path);
-      if (mod) imports.push(mod);
+      const mod = importModuleFrom(current.text, languageId);
+      if (mod) imports.add(mod);
     }
     for (const child of current.children) stack.push(child);
   }
+  return { calls: [...calls], imports: [...imports] };
 }
 
-const IMPORT_REGEXES: Array<[string, RegExp]> = [
-  ["typescript", /(?:import|export)[^'"]*?['"]([^'"]+)['"]/],
-  ["javascript", /(?:import|export)[^'"]*?['"]([^'"]+)['"]/],
-  ["tsx", /(?:import|export)[^'"]*?['"]([^'"]+)['"]/],
-  ["python", /^\s*from\s+(\S+?)\s+import|^\s*import\s+(\S+)/],
-  ["go", /"([^"]+)"/],
-  ["rust", /^use\s+([\w:]+)/],
-  ["java", /^import\s+(?:static\s+)?([\w.]+)/],
-  ["c", /^#include\s*[<"]([^>"]+)[>"]/],
-  ["cpp", /^#include\s*[<"]([^>"]+)[>"]/],
-  ["csharp", /^using\s+([\w.]+)/],
-  ["php", /^use\s+([\w\\]+)/],
-];
-
-function importModuleFrom(text: string, path: string): string | null {
-  const languageId = detectLanguage(path).id;
-  const regex = IMPORT_REGEXES.find(([id]) => id === languageId)?.[1] ?? /"([^"]+)"/;
-  const match = text.match(regex);
-  return match ? match[1] ?? match[0] : null;
+/** `a.b.c(args)` → `a.b.c`; chained or multi-line callees keep their head. */
+function cleanCallName(text: string): string | null {
+  const name = text.trim().split(/[\s(]/)[0].replace(/^new\s+/, "");
+  return name && name.length <= 200 ? name : null;
 }
 
-function extractHeritage(node: Parser.SyntaxNode, languageId: string): string[] {
-  if (languageId === "python") return [];
-  const heritage: string[] = [];
-  const stack: Parser.SyntaxNode[] = [...node.children];
-  while (stack.length) {
-    const current = stack.pop()!;
-    if (current.type === "class_heritage" || current.type === "superclass" || current.type === "base_class_clause" || current.type === "extends_clause" || current.type === "class_interface_clause") {
-      heritage.push(current.text.replace(/extends|implements|:|,/g, "").trim());
+const JS_IMPORT = /(?:import|export)[^'"]*?['"]([^'"]+)['"]/;
+const IMPORT_REGEXES: Record<string, RegExp> = {
+  typescript: JS_IMPORT,
+  tsx: JS_IMPORT,
+  javascript: JS_IMPORT,
+  python: /^\s*from\s+(\S+?)\s+import|^\s*import\s+([\w.]+)/,
+  go: /"([^"]+)"/,
+  rust: /^use\s+([\w:]+)/,
+  java: /^import\s+(?:static\s+)?([\w.]+)/,
+  c: /^#\s*include\s*[<"]([^>"]+)[>"]/,
+  cpp: /^#\s*include\s*[<"]([^>"]+)[>"]/,
+  csharp: /^using\s+(?:static\s+)?([\w.]+)/,
+  php: /^use\s+([\w\\]+)/,
+};
+
+function importModuleFrom(text: string, languageId: string): string | null {
+  const match = text.match(IMPORT_REGEXES[languageId] ?? /"([^"]+)"/);
+  if (!match) return null;
+  return match.slice(1).find(Boolean) ?? null;
+}
+
+const EXTENDS_CLAUSES = new Set([
+  "extends_clause",
+  "extends_type_clause",
+  "extends_interfaces", // Java interface heritage: `interface I extends J`
+  "superclass",
+  "base_class_clause",
+  "base_clause",
+  "base_list",
+]);
+const IMPLEMENTS_CLAUSES = new Set(["implements_clause", "super_interfaces", "class_interface_clause"]);
+/** Wrappers whose children are the actual heritage clauses. */
+const HERITAGE_WRAPPERS = new Set(["class_heritage", "decorated_definition", "class_definition"]);
+
+/** Supertypes named in a declaration's header (never from its body). */
+function extractHeritage(node: Parser.SyntaxNode): { extends: string[]; implements: string[] } {
+  const ext: string[] = [];
+  const impl: string[] = [];
+  const visit = (parent: Parser.SyntaxNode, depth: number) => {
+    // Python: `class A(Base, metaclass=M)`.
+    const superclasses = parent.type === "class_definition" ? parent.childForFieldName("superclasses") : null;
+    if (superclasses) ext.push(...typeNames(superclasses.text));
+    for (const child of parent.children) {
+      if (EXTENDS_CLAUSES.has(child.type)) ext.push(...typeNames(child.text));
+      else if (IMPLEMENTS_CLAUSES.has(child.type)) impl.push(...typeNames(child.text));
+      else if (HERITAGE_WRAPPERS.has(child.type) && depth < 2) {
+        const before = ext.length + impl.length;
+        visit(child, depth + 1);
+        // JavaScript: `class_heritage` holds the bare superclass expression.
+        if (child.type === "class_heritage" && ext.length + impl.length === before) {
+          ext.push(...typeNames(child.text));
+        }
+      }
     }
-    for (const child of current.children) stack.push(child);
-  }
-  return heritage;
+  };
+  visit(node, 0);
+  return { extends: [...new Set(ext)], implements: [...new Set(impl)] };
 }
 
-/** Splits a line range into semantic blocks of at most MAX_CHUNK_LINES. */
+/** `extends Base<T>, pkg.Other(arg)` → ["Base", "pkg.Other"]. */
+function typeNames(clause: string): string[] {
+  const text = clause.replace(/^\s*(extends|implements|:|<|\()\s*/, "").replace(/\)\s*$/, "");
+  const names: string[] = [];
+  let depth = 0;
+  let current = "";
+  for (const ch of `${text},`) {
+    if (ch === "<" || ch === "(" || ch === "[") depth += 1;
+    else if (ch === ">" || ch === ")" || ch === "]") depth -= 1;
+    else if (ch === "," && depth <= 0) {
+      const name = current.trim().replace(/^(public|protected|private|virtual)\s+/g, "");
+      if (/^[\w.$\\:]+$/.test(name)) names.push(name);
+      current = "";
+      depth = 0;
+    } else if (depth === 0) current += ch;
+  }
+  return names;
+}
+
+/** Splits a 0-based inclusive line range into blocks of at most MAX_CHUNK_LINES. */
 function blockChunks(
   lines: string[],
   start: number,
   end: number,
   symbolName: string | null,
+  symbolIndex: number | null,
   kind: string,
-  category: "code" | "test" | "documentation" | "configuration",
+  category: FileCategory,
 ): ParsedChunk[] {
   const chunks: ParsedChunk[] = [];
-  const chunkType: ChunkType = category === "test" ? "test" : category === "documentation" ? "documentation" : category === "configuration" ? "configuration" : "code";
+  const chunkType: ChunkType = category;
   let blockStart = start;
   while (blockStart <= end) {
     let blockEnd = Math.min(blockStart + MAX_CHUNK_LINES - 1, end);
-    if (blockEnd - blockStart >= MAX_CHUNK_LINES - 1) {
+    if (blockEnd < end) {
       // Prefer breaking on a blank line just before the hard limit.
       for (let i = blockEnd; i > blockStart + 20 && i > blockEnd - 40; i--) {
         if (lines[i]?.trim() === "") {
@@ -435,6 +569,7 @@ function blockChunks(
     }
     chunks.push({
       symbolName,
+      symbolIndex,
       kind,
       startLine: blockStart + 1,
       endLine: blockEnd + 1,
@@ -446,38 +581,90 @@ function blockChunks(
   return chunks;
 }
 
+/** Splits a chunk whose text exceeds MAX_CHUNK_CHARS (long or minified lines). */
+function splitByChars(chunk: ParsedChunk): ParsedChunk[] {
+  if (chunk.content.length <= MAX_CHUNK_CHARS) return [chunk];
+  const out: ParsedChunk[] = [];
+  let buffer: string[] = [];
+  let size = 0;
+  let bufferStart = chunk.startLine;
+  const flush = (nextStart: number) => {
+    if (buffer.length) {
+      out.push({ ...chunk, startLine: bufferStart, endLine: nextStart - 1, content: buffer.join("\n") });
+    }
+    buffer = [];
+    size = 0;
+    bufferStart = nextStart;
+  };
+  chunk.content.split("\n").forEach((line, offset) => {
+    const lineNo = chunk.startLine + offset;
+    if (line.length > MAX_CHUNK_CHARS) {
+      flush(lineNo);
+      let i = 0;
+      while (i < line.length) {
+        let end = Math.min(i + MAX_CHUNK_CHARS, line.length);
+        // Never split a surrogate pair: a lone surrogate cannot be stored in
+        // PostgreSQL text and would fail the whole file's transaction.
+        if (end < line.length) {
+          const code = line.charCodeAt(end - 1);
+          if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+        }
+        out.push({ ...chunk, startLine: lineNo, endLine: lineNo, content: line.slice(i, end) });
+        i = end;
+      }
+      bufferStart = lineNo + 1;
+      return;
+    }
+    if (size + line.length + 1 > MAX_CHUNK_CHARS) flush(lineNo);
+    buffer.push(line);
+    size += line.length + 1;
+  });
+  flush(chunk.endLine + 1);
+  return out;
+}
+
+/**
+ * Enforces the size cap, drops whitespace-only chunks, and removes exact
+ * duplicates (a one-line class and its one-line method share the same text).
+ */
+function finalizeChunks(chunks: ParsedChunk[]): ParsedChunk[] {
+  const seen = new Set<string>();
+  const out: ParsedChunk[] = [];
+  for (const chunk of chunks.flatMap(splitByChars)) {
+    if (!chunk.content.trim()) continue;
+    const key = `${chunk.startLine}\u0000${chunk.content}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(chunk);
+  }
+  return out;
+}
+
 /** Block-based fallback used when no AST support exists. */
-export function fallbackChunks(content: string, category: "code" | "test" | "documentation" | "configuration"): ParsedChunk[] {
-  const lines = content.split("\n");
+export function fallbackChunks(content: string, category: FileCategory): ParsedChunk[] {
   if (!content.trim()) return [];
-  return blockChunks(lines, 0, lines.length - 1, null, "module", category);
+  const lines = content.split("\n");
+  return finalizeChunks(blockChunks(lines, 0, lines.length - 1, null, null, "module", category));
 }
 
 /** Documentation sections for markdown, split on headings. */
-export function parseMarkdown(path: string, content: string): ParsedFile {
+export function parseMarkdown(_path: string, content: string): ParsedFile {
   const symbols: ParsedSymbol[] = [];
   const chunks: ParsedChunk[] = [];
   const lines = content.split("\n");
-  let currentHeading: { name: string; line: number } | null = null;
+  let heading: { name: string; line: number } | null = null;
   let sectionStart = 0;
 
   const flush = (endLine: number) => {
-    const body = lines.slice(sectionStart, endLine + 1).join("\n").trim();
-    if (!body) return;
-    chunks.push({
-      symbolName: currentHeading ? `docs:${currentHeading.name}` : null,
-      kind: currentHeading ? "section" : "module",
-      startLine: sectionStart + 1,
-      endLine: endLine + 1,
-      content: body,
-      chunkType: "documentation",
-    });
-    if (currentHeading) {
+    if (endLine < sectionStart || !lines.slice(sectionStart, endLine + 1).join("\n").trim()) return;
+    let symbolIndex: number | null = null;
+    if (heading) {
+      symbolIndex = symbols.length;
       symbols.push({
-        name: currentHeading.name,
-        qualifiedName: currentHeading.name,
+        name: heading.name,
+        qualifiedName: heading.name,
         kind: "section",
-        startLine: currentHeading.line + 1,
+        startLine: heading.line + 1,
         endLine: endLine + 1,
         parentName: null,
         calls: [],
@@ -486,16 +673,35 @@ export function parseMarkdown(path: string, content: string): ParsedFile {
         implements: [],
       });
     }
+    chunks.push(
+      ...blockChunks(
+        lines,
+        sectionStart,
+        endLine,
+        heading ? `docs:${heading.name}` : null,
+        symbolIndex,
+        heading ? "section" : "module",
+        "documentation",
+      ),
+    );
   };
 
+  let inFence = false;
   for (let i = 0; i < lines.length; i++) {
-    const match = lines[i].match(/^(#{1,6})\s+(.+)$/);
+    if (/^\s*(```|~~~)/.test(lines[i])) inFence = !inFence;
+    if (inFence) continue; // `# comment` inside a code block is not a heading
+    const match = lines[i].match(/^(#{1,6})\s+(.+?)\s*#*\s*$/);
     if (match) {
       flush(i - 1);
-      currentHeading = { name: match[2].trim(), line: i };
+      heading = { name: match[2].trim().slice(0, 200), line: i };
       sectionStart = i;
     }
   }
   flush(lines.length - 1);
-  return { language: "markdown", symbols, chunks, error: null };
+  return {
+    language: "markdown",
+    symbols,
+    chunks: finalizeChunks(chunks).map((c) => ({ ...c, content: c.content.trim() })),
+    error: null,
+  };
 }

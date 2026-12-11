@@ -1,55 +1,73 @@
-import { readFile, stat } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { lstat, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { parseFile, preloadGrammars, type ParsedChunk, type ParsedSymbol } from "@/lib/indexing/parser";
-import { detectLanguage, fileCategory } from "@/lib/indexing/languages";
-import { resolveEmbeddingConfig, embedTexts, type EmbeddingConfig } from "@/lib/embedding/provider";
+import { parseFile, preloadGrammars, type ParsedFile } from "@/lib/indexing/parser";
 import {
+  EmbeddingNotConfiguredError,
+  embedTexts,
+  isEmbeddingConfigured,
+  resolveEmbeddingConfig,
+  type EmbeddingConfig,
+} from "@/lib/embedding/provider";
+import {
+  deleteOtherVersions,
+  deleteStaleVectorsForFile,
   deleteVectorsForFile,
   ensureCollection,
   pointIdFor,
   upsertVectors,
-  type VectorPayload,
+  type VectorPoint,
 } from "@/lib/qdrant";
 import { env } from "@/lib/env";
 import { prisma } from "@/lib/prisma";
-import { recordMetric } from "@/lib/metrics";
 import {
-  checkoutCommit,
   cloneRepository,
   commitRange,
   currentHead,
   diffFiles,
-  fetchBranch,
+  fetchAndCheckout,
   isAncestor,
+  isUsableClone,
   latestCommit,
   listFiles,
   type GitChange,
+  type GitCommit,
 } from "@/lib/git/git";
-import {
-  decryptRepoCredentials,
-  ensureWorkspace,
-  pruneWorkspaces,
-} from "@/lib/git/workspace";
-import { createHash } from "node:crypto";
-import type { ChunkType, FileStatus, ProjectProvider } from "@/generated/prisma/enums";
+import { decryptRepoCredentials, ensureWorkspace, pruneWorkspaces } from "@/lib/git/workspace";
+
+export type IndexMode = "initial" | "incremental" | "full" | "reembed";
 
 export interface IndexJobContext {
   projectId: string;
-  /** "initial" | "incremental" | "full" | "reembed" */
-  mode: "initial" | "incremental" | "full" | "reembed";
+  /**
+   * initial / incremental — skip files whose content hash is unchanged;
+   * full / reembed — reprocess every file (reembed also drops vectors of
+   * other embedding versions).
+   */
+  mode: IndexMode;
   onProgress?: (progress: number, stage: string) => void;
   isCancelled?: () => Promise<boolean> | boolean;
+  /** Aborted when the owning job is cancelled or the worker shuts down; forwarded to embedding calls so a long batch stops promptly. */
+  signal?: AbortSignal;
 }
 
 export interface IndexResult {
   filesProcessed: number;
   filesSkipped: number;
   filesFailed: number;
+  filesDeleted: number;
   chunksProcessed: number;
   embeddingsGenerated: number;
   vectorsWritten: number;
-  filesDeleted: number;
+  /** First failures, for the job record (capped). */
   failedFiles: { path: string; error: string }[];
+}
+
+export class CancelledError extends Error {
+  constructor() {
+    super("Job cancelled");
+    this.name = "CancelledError";
+  }
 }
 
 /** Paths never indexed, regardless of repository. */
@@ -75,342 +93,303 @@ const SKIP_DIRS = new Set([
   ".vscode",
 ]);
 
-/** Skip files that are obviously non-source (per common convention). */
-const SKIP_FILE_PATTERNS = [
-  /\.(png|jpg|jpeg|gif|svg|ico|webp|bmp|tiff|woff2?|ttf|otf|eot|mp4|mp3|mov|avi|pdf|zip|gz|tar|tgz|bz2|7z|jar|war|class|pyc|o|a|so|dylib|dll|exe|wasm|lock|lockb)$/,
-];
+/** Files that are obviously not source: binaries, archives, lockfiles, generated bundles. */
+const SKIP_FILE_PATTERN =
+  /\.(png|jpe?g|gif|svg|ico|webp|bmp|tiff|woff2?|ttf|otf|eot|mp4|mp3|mov|avi|pdf|zip|gz|tar|tgz|bz2|7z|jar|war|class|pyc|o|a|so|dylib|dll|exe|wasm|lock|lockb|map)$|\.min\.(js|css)$|(^|\/)(\.gitignore|\.dockerignore|\.gitmodules|package-lock\.json|pnpm-lock\.yaml)$/i;
 
-/** Default ignore file patterns (e.g. .gitignore at repository root). */
-const DEFAULT_IGNORES = [
-  /^\.gitignore$/,
-  /^\.dockerignore$/,
-  /^\.gitmodules$/,
-];
+const MAX_REPORTED_FAILURES = 50;
+const PROGRESS_INTERVAL_MS = 1000;
 
+export function shouldSkipPath(path: string): boolean {
+  return path.split("/").some((part) => SKIP_DIRS.has(part)) || SKIP_FILE_PATTERN.test(path);
+}
+
+interface KnownFile {
+  id: string;
+  hash: string;
+  status: string;
+  lastIndexedAt: Date | null;
+}
+
+interface RunState {
+  projectId: string;
+  repositoryId: string;
+  workspace: string;
+  commit: string;
+  embedding: EmbeddingConfig;
+  mode: IndexMode;
+  result: IndexResult;
+  known: Map<string, KnownFile>;
+  signal?: AbortSignal;
+}
+
+/**
+ * Runs an indexing job and keeps the project's status truthful: `synced` on
+ * success, `error` on failure, and the pre-run state after a cancellation.
+ */
 export async function runIndexJob(ctx: IndexJobContext): Promise<IndexResult> {
-  const cfg = env();
+  const db = prisma();
+  try {
+    return await indexProject(ctx);
+  } catch (err) {
+    const repo = await db.repository.findUnique({
+      where: { projectId: ctx.projectId },
+      select: { lastKnownCommit: true },
+    });
+    const status = err instanceof CancelledError ? (repo?.lastKnownCommit ? "synced" : "created") : "error";
+    await db.project.updateMany({ where: { id: ctx.projectId }, data: { status } });
+    throw err;
+  }
+}
+
+async function indexProject(ctx: IndexJobContext): Promise<IndexResult> {
   const db = prisma();
   const project = await db.project.findUnique({
     where: { id: ctx.projectId },
     include: { repository: true },
   });
-  if (!project || !project.repository) {
+  if (!project?.repository) {
     throw new Error(`Project ${ctx.projectId} has no repository configured`);
   }
   const repo = project.repository;
-  const embedding = await resolveEmbeddingConfig(project.id);
-  await ensureCollection(project.id, embedding.dimensions);
-
-  const progress = (pct: number, stage: string) => ctx.onProgress?.(pct, stage);
-  const cancelled = () => (ctx.isCancelled ? Promise.resolve(ctx.isCancelled()) : Promise.resolve(false));
-
-  progress(2, "syncing repository");
-  const workspace = await syncRepository(ctx.projectId, repo.url, repo.branch, repo.provider, repo.credentialsEncrypted, cancelled);
-  if (await cancelled()) throw new CancelledError();
-
-  const head = await currentHead(workspace);
-  await db.repository.update({
-    where: { id: repo.id },
-    data: { syncStatus: "synced", syncError: null, lastSuccessfulSync: new Date() },
-  });
-
-  // ── Change detection ────────────────────────────────────────────────────
-  let changes: GitChange[] | null = null;
-  const fromCommit: string | null = repo.lastKnownCommit;
-  if (ctx.mode === "incremental" && fromCommit && head !== fromCommit) {
-    if (await isAncestor(workspace, fromCommit, head)) {
-      changes = await diffFiles(workspace, fromCommit, head);
-    }
-    // History rewrite: fall through to a full scan (hash-based detection).
-  }
-  let allFiles: string[] | null = null;
-  if (!changes) {
-    allFiles = await listFiles(workspace);
-    changes = allFiles.map((path) => ({ status: "A" as const, path }));
-  }
-
-  // ── Commit metadata ─────────────────────────────────────────────────────
-  if (fromCommit && head !== fromCommit) {
-    const commits = await commitRange(workspace, fromCommit, head);
-    await db.$transaction(
-      commits.map((c) =>
-        db.commit.upsert({
-          where: { repositoryId_sha: { repositoryId: repo.id, sha: c.sha } },
-          create: {
-            repositoryId: repo.id,
-            sha: c.sha,
-            message: c.message.slice(0, 2000),
-            author: c.author,
-            authoredAt: c.authoredAt,
-          },
-          update: {},
-        }),
-      ),
-    );
-  } else if (!fromCommit) {
-    // First index: retain the tip commit so history has a starting point.
-    const tip = await latestCommit(workspace);
-    if (tip) {
-      await db.commit.upsert({
-        where: { repositoryId_sha: { repositoryId: repo.id, sha: tip.sha } },
-        create: {
-          repositoryId: repo.id,
-          sha: tip.sha,
-          message: tip.message.slice(0, 2000),
-          author: tip.author,
-          authoredAt: tip.authoredAt,
-        },
-        update: {},
-      });
-    }
-  }
-
-  progress(10, "changed files detected");
-
-  // ── Process files ───────────────────────────────────────────────────────
-  const result: IndexResult = {
-    filesProcessed: 0,
-    filesSkipped: 0,
-    filesFailed: 0,
-    chunksProcessed: 0,
-    embeddingsGenerated: 0,
-    vectorsWritten: 0,
-    filesDeleted: 0,
-    failedFiles: [],
+  const cancelled = async () => {
+    if (ctx.isCancelled && (await ctx.isCancelled())) throw new CancelledError();
   };
 
-  const filesToDelete = new Set<string>();
-  if (changes) {
-    for (const change of changes) {
-      if (change.status === "D") filesToDelete.add(change.path);
+  const embedding = await resolveEmbeddingConfig(project.id);
+  if (!isEmbeddingConfigured(embedding)) throw new EmbeddingNotConfiguredError();
+  await preloadGrammars();
+
+  let lastProgress = 0;
+  const progress = (pct: number, stage: string, force = false) => {
+    if (!force && Date.now() - lastProgress < PROGRESS_INTERVAL_MS) return;
+    lastProgress = Date.now();
+    ctx.onProgress?.(pct, stage);
+  };
+
+  // ── Sync ────────────────────────────────────────────────────────────────
+  progress(2, "syncing repository", true);
+  await db.project.update({ where: { id: project.id }, data: { status: "syncing" } });
+  const workspace = await syncProjectRepository(project.id);
+  await cancelled();
+  // After a successful sync this only fails for an empty repository (unborn
+  // HEAD); the full scan below then indexes zero files.
+  const head = await currentHead(workspace).catch(() => "");
+
+  // Full and re-embed runs rewrite every vector, so they may rebuild a
+  // collection whose dimensions no longer match the embedding model.
+  const rewritesEverything = ctx.mode === "full" || ctx.mode === "reembed";
+  await ensureCollection(project.id, embedding.dimensions, { recreateOnMismatch: rewritesEverything });
+
+  // ── Change detection ────────────────────────────────────────────────────
+  const known = new Map<string, KnownFile>(
+    (
+      await db.file.findMany({
+        where: { repositoryId: repo.id },
+        select: { id: true, path: true, hash: true, status: true, lastIndexedAt: true },
+      })
+    ).map((f) => [f.path, f]),
+  );
+  const fromCommit = repo.lastKnownCommit;
+  const hasHistory = !!fromCommit && head !== "" && (await isAncestor(workspace, fromCommit, head));
+  const creds = decryptRepoCredentials(repo.credentialsEncrypted);
+
+  let changes: GitChange[];
+  if (ctx.mode === "incremental" && hasHistory) {
+    changes = fromCommit === head ? [] : await diffFiles(workspace, fromCommit!, head, creds);
+    // Files that failed last time are retried even when git reports no change.
+    const touched = new Set(changes.map((c) => c.path));
+    for (const [path, file] of known) {
+      if (file.status === "failed" && !touched.has(path)) changes.push({ status: "M", path });
+    }
+  } else {
+    // Full scan (first index, explicit full/reembed, or rewritten history):
+    // every tracked file is a candidate and anything no longer tracked goes.
+    const tracked = await listFiles(workspace);
+    const trackedSet = new Set(tracked);
+    changes = tracked.map((path) => ({ status: "M" as const, path }));
+    for (const path of known.keys()) {
+      if (!trackedSet.has(path)) changes.push({ status: "D", path });
     }
   }
 
-  const processed = new Set<string>();
-  for (const change of changes) {
-    if (await cancelled()) throw new CancelledError();
-    const { path } = change;
-    if (change.status === "D") {
-      await deleteFileFromIndex(ctx.projectId, repo.id, path);
-      result.filesDeleted += 1;
-      continue;
-    }
-    if (processed.has(path)) continue;
-    processed.add(path);
+  if (head) await recordCommits(repo.id, workspace, hasHistory ? fromCommit : null, head);
+  progress(10, "changed files detected", true);
 
-    const ok = await processFile({
-      workspace,
-      projectId: ctx.projectId,
-      repositoryId: repo.id,
-      path,
-      commit: head,
-      embedding,
-      mode: ctx.mode,
-      result,
-    });
-    if (ok === "indexed") result.filesProcessed += 1;
-    else if (ok === "skipped") result.filesSkipped += 1;
-    else {
-      result.filesFailed += 1;
-      result.failedFiles.push({ path, error: ok });
+  // ── Process files ───────────────────────────────────────────────────────
+  const state: RunState = {
+    projectId: project.id,
+    repositoryId: repo.id,
+    workspace,
+    commit: head,
+    embedding,
+    mode: ctx.mode,
+    known,
+    signal: ctx.signal,
+    result: {
+      filesProcessed: 0,
+      filesSkipped: 0,
+      filesFailed: 0,
+      filesDeleted: 0,
+      chunksProcessed: 0,
+      embeddingsGenerated: 0,
+      vectorsWritten: 0,
+      failedFiles: [],
+    },
+  };
+  const { result } = state;
+
+  for (let i = 0; i < changes.length; i++) {
+    await cancelled();
+    const { path, status } = changes[i];
+    if (status === "D") {
+      if (await removeFromIndex(state, path)) result.filesDeleted += 1;
+    } else {
+      let outcome: FileOutcome;
+      try {
+        outcome = await processFile(state, path);
+      } catch (err) {
+        // Cancellation is job-level, never a per-file failure.
+        if (err instanceof CancelledError) throw err;
+        // One bad file must never take the whole job down with it.
+        outcome = { failed: (err as Error).message || "Unknown error" };
+        await markFileFailed(state, path, outcome.failed).catch(() => undefined);
+      }
+      if (outcome === "indexed") result.filesProcessed += 1;
+      else if (outcome === "skipped") result.filesSkipped += 1;
+      else if (outcome === "removed") result.filesDeleted += 1;
+      else {
+        result.filesFailed += 1;
+        if (result.failedFiles.length < MAX_REPORTED_FAILURES) {
+          result.failedFiles.push({ path, error: outcome.failed.slice(0, 500) });
+        }
+      }
     }
-    const done = processed.size;
-    const total = changes.length;
-    const pct = 10 + Math.round((done / Math.max(1, total)) * 80);
-    progress(pct, `indexing files (${done}/${total})`);
+    progress(10 + Math.round(((i + 1) / changes.length) * 85), `indexing files (${i + 1}/${changes.length})`);
   }
 
-  // Reembed mode: purge vectors for every non-current embedding version.
+  // Nothing got through: a systemic problem (embedding API down, bad
+  // credentials), not a property of individual files. Fail the job so it is
+  // retried instead of reporting an empty index as success.
+  if (result.filesFailed > 0 && result.filesProcessed === 0) {
+    throw new Error(
+      `Indexing failed for all ${result.filesFailed} file(s): ${result.failedFiles[0]?.error ?? "unknown error"}`,
+    );
+  }
+
   if (ctx.mode === "reembed") {
-    await purgeOtherVersions(ctx.projectId, embedding.version);
+    await deleteOtherVersions(project.id, embedding.version);
   }
 
   // ── Final state ─────────────────────────────────────────────────────────
-  await db.repository.update({
-    where: { id: repo.id },
-    data: { lastKnownCommit: head },
-  });
-  await db.project.update({
-    where: { id: ctx.projectId },
-    data: { status: "synced" },
-  });
-  await pruneWorkspaces();
-  progress(100, "completed");
-
-  await recordMetric("indexing_duration_ms", 0, ctx.projectId);
+  // Failed files stay flagged in the file table and are retried by the next
+  // incremental run, so the indexed commit can safely advance.
+  await db.repository.update({ where: { id: repo.id }, data: { lastKnownCommit: head || null } });
+  await db.project.update({ where: { id: project.id }, data: { status: "synced" } });
+  await pruneWorkspaces().catch(() => 0);
+  progress(100, "completed", true);
   return result;
 }
 
-/** Reads a file's content as UTF-8; returns null when unreadable/binary. */
-export async function readSourceFile(absolute: string): Promise<string | null> {
-  try {
-    const buf = await readFile(absolute);
-    if (buf.includes(0)) return null;
-    return buf.toString("utf8");
-  } catch {
-    return null;
-  }
+type FileOutcome = "indexed" | "skipped" | "removed" | { failed: string };
+
+/** Drops a path that should no longer be indexed; reports what happened. */
+async function dropPath(state: RunState, path: string): Promise<FileOutcome> {
+  return (await removeFromIndex(state, path)) ? "removed" : "skipped";
 }
 
-interface ProcessFileArgs {
-  workspace: string;
-  projectId: string;
-  repositoryId: string;
-  path: string;
-  commit: string;
-  embedding: EmbeddingConfig;
-  mode: "initial" | "incremental" | "full" | "reembed";
-  result: IndexResult;
-}
-
-type FileOutcome = "indexed" | "skipped" | string /* error message */;
-
-async function processFile(args: ProcessFileArgs): Promise<FileOutcome> {
-  const { workspace, path, repositoryId, projectId, commit, embedding, mode, result } = args;
+async function processFile(state: RunState, path: string): Promise<FileOutcome> {
+  const { workspace, repositoryId, projectId, commit, embedding, mode, result, known, signal } = state;
   const db = prisma();
-  const cfg = env();
 
-  if (shouldSkipPath(path)) return "skipped";
+  if (shouldSkipPath(path)) return dropPath(state, path);
 
   const absolute = join(workspace, path);
-  let info;
+  let size: number;
   try {
-    info = await stat(absolute);
+    // lstat: a tracked symlink could point outside the clone; never follow it.
+    const info = await lstat(absolute);
+    if (!info.isFile()) return dropPath(state, path); // symlink, submodule, …
+    size = info.size;
   } catch {
-    return `unreadable: ${path}`;
+    return dropPath(state, path);
   }
-  if (info.size > cfg.MAX_FILE_SIZE_BYTES) return "skipped";
-  if (info.size === 0) return "skipped";
+  if (size === 0 || size > env().MAX_FILE_SIZE_BYTES) return dropPath(state, path);
 
+  const buf = await readFile(absolute);
+  if (buf.includes(0)) return dropPath(state, path); // binary
   let content: string;
   try {
-    const buf = await readFile(absolute);
-    if (buf.includes(0)) return "skipped"; // binary
-    content = buf.toString("utf8");
+    content = new TextDecoder("utf-8", { fatal: true }).decode(buf);
   } catch {
-    return `unreadable: ${path}`;
+    return dropPath(state, path); // not UTF-8 text
   }
+  const hash = createHash("sha256").update(buf).digest("hex");
 
-  const hash = createHash("sha256").update(content).digest("hex");
-
-  // Incremental: unchanged content is not reprocessed. `full` and `reembed`
-  // modes always re-run the pipeline (hash-based dedup still applies within
-  // the same run via the files table, but they intentionally reprocess).
-  const existing = await db.file.findUnique({
-    where: { repositoryId_path: { repositoryId, path } },
-  });
-  const unchanged =
-    existing &&
-    existing.hash === hash &&
-    existing.status === "indexed" &&
-    existing.lastIndexedAt !== null;
-  if (unchanged && (mode === "incremental" || mode === "initial")) {
-    return "skipped";
-  }
+  const existing = known.get(path);
+  const unchanged = existing?.hash === hash && existing.status === "indexed" && existing.lastIndexedAt !== null;
+  if (unchanged && (mode === "incremental" || mode === "initial")) return "skipped";
 
   const parsed = parseFile(path, content);
 
-  // Embed all chunk contents in batches.
-  const texts = parsed.chunks.map((c) => c.content);
-  let vectors: number[][] = [];
+  let vectors: number[][];
   try {
-    vectors = await embedTexts(embedding, texts);
+    vectors = await embedTexts(embedding, parsed.chunks.map((c) => c.content), { projectId, signal });
   } catch (err) {
-    await markFileFailed(repositoryId, path, hash, parsed.language, commit, (err as Error).message);
-    return (err as Error).message;
+    // An aborted embedding call means the job itself was cancelled; do not
+    // flag the file failed for it.
+    if (signal?.aborted) throw new CancelledError();
+    const message = (err as Error).message;
+    await markFileFailed(state, path, message, { hash, size, language: parsed.language });
+    return { failed: message };
   }
-  result.chunksProcessed += parsed.chunks.length;
-  result.embeddingsGenerated += vectors.length;
-
-  // ── Persist: PG metadata first, then Qdrant vectors ────────────────────
-  const category = fileCategory(path);
-  const file = await db.file.upsert({
-    where: { repositoryId_path: { repositoryId, path } },
-    create: {
-      projectId,
-      repositoryId,
-      path,
-      language: parsed.language,
-      hash,
-      size: info.size,
-      status: "indexed",
-      lastIndexedCommit: commit,
-      lastIndexedAt: new Date(),
-    },
-    update: {
-      hash,
-      size: info.size,
-      status: "indexed",
-      error: null,
-      language: parsed.language,
-      lastIndexedCommit: commit,
-      lastIndexedAt: new Date(),
-    },
-  });
-
-  // Remove previous chunks/symbols for this file (content changed).
-  await db.chunk.deleteMany({ where: { fileId: file.id } });
-  await db.symbol.deleteMany({ where: { fileId: file.id } });
-
-  // Insert symbols with structural metadata. File-level imports/calls are
-  // inherited by top-level symbols so dependency lookups return the module's
-  // imports regardless of which symbol is queried.
-  const symbolIdByQualified = new Map<string, string>();
-  const fileSymbol = parsed.symbols.find((s) => s.kind === "module");
-  const fileImports = fileSymbol?.imports ?? [];
-  const fileCalls = fileSymbol?.calls ?? [];
-  for (const sym of parsed.symbols) {
-    const isTopLevel = sym.parentName === null;
-    const created = await db.symbol.create({
-      data: {
+  // ── PostgreSQL: replace the file's rows atomically ──────────────────────
+  // The file is written as `failed` first and only promoted to `indexed`
+  // once its vectors are in Qdrant: a crash in between leaves a row the
+  // next incremental run retries, never a silently half-indexed file.
+  const fileId = existing?.id ?? randomUUID();
+  const { symbolRows, chunkRows } = buildRows(parsed, { projectId, fileId, embedding });
+  await db.$transaction([
+    db.file.upsert({
+      where: { repositoryId_path: { repositoryId, path } },
+      create: {
+        id: fileId,
         projectId,
-        fileId: file.id,
-        name: sym.name,
-        qualifiedName: sym.qualifiedName,
-        kind: sym.kind,
+        repositoryId,
+        path,
         language: parsed.language,
-        startLine: sym.startLine,
-        endLine: sym.endLine,
-        parentName: sym.parentName,
-        metadata: {
-          calls: dedupe(isTopLevel ? [...sym.calls, ...fileCalls] : sym.calls),
-          imports: dedupe(isTopLevel ? [...sym.imports, ...fileImports] : sym.imports),
-          extends: dedupe(sym.extends),
-        },
+        hash,
+        size,
+        status: "failed",
+        error: "Indexing did not complete",
+        lastIndexedCommit: commit,
       },
-    });
-    symbolIdByQualified.set(sym.qualifiedName, created.id);
-  }
+      update: {
+        hash,
+        size,
+        language: parsed.language,
+        status: "failed",
+        error: "Indexing did not complete",
+        lastIndexedCommit: commit,
+      },
+    }),
+    db.chunk.deleteMany({ where: { fileId } }),
+    db.symbol.deleteMany({ where: { fileId } }),
+    db.symbol.createMany({ data: symbolRows }),
+    db.chunk.createMany({ data: chunkRows }),
+  ]);
+  known.set(path, { id: fileId, hash, status: "failed", lastIndexedAt: null });
 
-  // Insert chunks + vectors.
-  const points: Array<{ id: string; vector: number[]; payload: VectorPayload }> = [];
-  let chunksInserted = 0;
-  for (let i = 0; i < parsed.chunks.length; i++) {
+  // ── Qdrant: write the new vectors, then drop the file's previous ones ───
+  const points: VectorPoint[] = chunkRows.map((row, i) => {
     const chunk = parsed.chunks[i];
-    const symbolId = chunk.symbolName ? symbolIdByQualified.get(chunk.symbolName) : undefined;
-    const created = await db.chunk.create({
-      data: {
-        projectId,
-        fileId: file.id,
-        symbolId,
-        content: chunk.content,
-        contentHash: createHash("sha256").update(chunk.content).digest("hex"),
-        chunkType: chunkTypeOf(chunk, category),
-        startLine: chunk.startLine,
-        endLine: chunk.endLine,
-        embeddingModel: embedding.model,
-        embeddingVersion: embedding.version,
-        status: "embedded",
-      },
-    });
-    chunksInserted += 1;
-    points.push({
-      id: pointIdFor(created.id),
+    return {
+      id: pointIdFor(row.id),
       vector: vectors[i],
       payload: {
         project_id: projectId,
-        file_id: file.id,
-        chunk_id: created.id,
+        file_id: fileId,
+        chunk_id: row.id,
         path,
         symbol: chunk.symbolName,
         kind: chunk.kind,
@@ -418,145 +397,187 @@ async function processFile(args: ProcessFileArgs): Promise<FileOutcome> {
         module: chunk.symbolName ? chunk.symbolName.split(".")[0] : null,
         start_line: chunk.startLine,
         end_line: chunk.endLine,
-        content_hash: created.contentHash,
+        content_hash: row.contentHash,
         embedding_model: embedding.model,
         embedding_version: embedding.version,
-        chunk_type: created.chunkType,
+        chunk_type: row.chunkType,
         content: chunk.content,
       },
-    });
-  }
-
-  // Remove stale vectors for this file at any embedding version before upsert.
-  await deleteVectorsForFile(projectId, file.id);
+    };
+  });
   await upsertVectors(projectId, points);
+  await deleteStaleVectorsForFile(
+    projectId,
+    fileId,
+    points.map((p) => p.id),
+  );
   result.vectorsWritten += points.length;
+
+  const lastIndexedAt = new Date();
+  await db.file.update({
+    where: { id: fileId },
+    // A parse note (fallback chunking) is kept on the row for the dashboard.
+    data: { status: "indexed", error: parsed.error, lastIndexedAt },
+  });
+  known.set(path, { id: fileId, hash, status: "indexed", lastIndexedAt });
+  // Counters advance only once the file is fully indexed, so a file that
+  // fails part-way does not inflate the job's reported totals.
+  result.chunksProcessed += parsed.chunks.length;
+  result.embeddingsGenerated += vectors.length;
   return "indexed";
 }
 
-function chunkTypeOf(
-  chunk: ParsedChunk,
-  category: "code" | "test" | "documentation" | "configuration",
-): ChunkType {
-  if (chunk.chunkType === "documentation" || category === "documentation") return "documentation";
-  if (category === "test") return "test";
-  if (category === "configuration") return "configuration";
-  return "code";
-}
-
-async function markFileFailed(
-  repositoryId: string,
-  path: string,
-  hash: string,
-  language: string,
-  commit: string,
-  error: string,
-): Promise<void> {
-  const db = prisma();
-  const existing = await db.file.findUnique({
-    where: { repositoryId_path: { repositoryId, path } },
-  });
-  if (existing) {
-    await db.file.update({
-      where: { id: existing.id },
-      data: { status: "failed", error: error.slice(0, 2000), hash, language, lastIndexedCommit: commit },
-    });
-  }
-}
-
-/** Removes a deleted file's chunks, symbols and vectors from every index. */
-export async function deleteFileFromIndex(
-  projectId: string,
-  repositoryId: string,
-  path: string,
-): Promise<void> {
-  const db = prisma();
-  const file = await db.file.findUnique({
-    where: { repositoryId_path: { repositoryId, path } },
-  });
-  if (!file) return;
-  await deleteVectorsForFile(projectId, file.id);
-  await db.chunk.deleteMany({ where: { fileId: file.id } });
-  await db.symbol.deleteMany({ where: { fileId: file.id } });
-  await db.file.delete({ where: { id: file.id } });
-}
-
-/** Deletes vectors whose embedding version no longer matches the config. */
-async function purgeOtherVersions(projectId: string, currentVersion: number): Promise<void> {
-  const { qdrant } = await import("@/lib/qdrant");
-  const collection = `proj_${projectId}`;
-  const client = qdrant();
-  const exists = await client.collectionExists(collection);
-  if (!exists.exists) return;
-  // Scroll all points with a non-current version and delete them.
-  let offset: string | number | null | undefined;
-  const ids: (string | number)[] = [];
-  for (let page = 0; page < 1000; page++) {
-    const scroll = await client.scroll(collection, {
-      limit: 500,
-      offset: offset ?? undefined,
-      filter: {
-        must_not: [{ key: "embedding_version", match: { value: currentVersion } }],
+/** Builds symbol and chunk rows with client-generated ids so they can reference each other. */
+function buildRows(
+  parsed: ParsedFile,
+  ctx: { projectId: string; fileId: string; embedding: EmbeddingConfig },
+) {
+  // File-level imports/calls are inherited by top-level symbols so dependency
+  // lookups return the module's imports regardless of which symbol is queried.
+  // Matched on the parser's explicit marker, not shape: a genuine one-line
+  // module declaration at line 1 (e.g. `namespace NS { ... }`) has the same
+  // shape and must not lend its calls/imports to top-level symbols.
+  const fileSymbol = parsed.symbols.find((s) => s.isFileSymbol);
+  const symbolRows = parsed.symbols.map((sym) => {
+    const inherit = sym.parentName === null && fileSymbol && sym !== fileSymbol;
+    return {
+      id: randomUUID(),
+      projectId: ctx.projectId,
+      fileId: ctx.fileId,
+      name: sym.name,
+      qualifiedName: sym.qualifiedName,
+      kind: sym.kind,
+      language: parsed.language,
+      startLine: sym.startLine,
+      endLine: sym.endLine,
+      parentName: sym.parentName,
+      metadata: {
+        calls: dedupe(inherit ? [...sym.calls, ...fileSymbol.calls] : sym.calls),
+        imports: dedupe(inherit ? [...sym.imports, ...fileSymbol.imports] : sym.imports),
+        extends: dedupe(sym.extends),
+        implements: dedupe(sym.implements),
       },
-      with_payload: false,
-      with_vector: false,
-    });
-    ids.push(...scroll.points.map((p) => p.id));
-    if (!scroll.next_page_offset) break;
-    offset = scroll.next_page_offset as string | number;
-  }
-  for (let i = 0; i < ids.length; i += 500) {
-    await client.delete(collection, { points: ids.slice(i, i + 500), wait: true });
-  }
-}
-
-function shouldSkipPath(path: string): boolean {
-  const parts = path.split("/");
-  if (parts.some((part) => SKIP_DIRS.has(part))) return true;
-  if (SKIP_FILE_PATTERNS.some((re) => re.test(path))) return true;
-  if (DEFAULT_IGNORES.some((re) => re.test(path))) return true;
-  return false;
+    };
+  });
+  const chunkRows = parsed.chunks.map((chunk) => ({
+    id: randomUUID(),
+    projectId: ctx.projectId,
+    fileId: ctx.fileId,
+    symbolId: chunk.symbolIndex !== null ? symbolRows[chunk.symbolIndex]?.id : undefined,
+    content: chunk.content,
+    contentHash: createHash("sha256").update(chunk.content).digest("hex"),
+    chunkType: chunk.chunkType,
+    startLine: chunk.startLine,
+    endLine: chunk.endLine,
+    embeddingModel: ctx.embedding.model,
+    embeddingVersion: ctx.embedding.version,
+    status: "embedded" as const,
+  }));
+  return { symbolRows, chunkRows };
 }
 
 function dedupe(items: string[]): string[] {
   return [...new Set(items.filter(Boolean))];
 }
 
-/** Synchronizes the workspace to the branch tip; returns the workspace path. */
-export async function syncRepository(
-  projectId: string,
-  url: string,
-  branch: string,
-  provider: ProjectProvider,
-  credentialsEncrypted: string | null,
-  cancelled: () => Promise<boolean>,
-): Promise<string> {
-  const workspace = await ensureWorkspace(projectId);
-  const creds = decryptRepoCredentials(credentialsEncrypted);
-  const { stat } = await import("node:fs/promises");
-  let exists = false;
+/** Records a file as failed so the dashboard shows it and the next run retries it. */
+async function markFileFailed(
+  state: RunState,
+  path: string,
+  error: string,
+  meta: { hash?: string; size?: number; language?: string } = {},
+): Promise<void> {
+  const data = {
+    status: "failed" as const,
+    error: error.slice(0, 2000),
+    lastIndexedCommit: state.commit,
+    ...(meta.hash !== undefined ? { hash: meta.hash } : {}),
+    ...(meta.size !== undefined ? { size: meta.size } : {}),
+    ...(meta.language !== undefined ? { language: meta.language } : {}),
+  };
+  const file = await prisma().file.upsert({
+    where: { repositoryId_path: { repositoryId: state.repositoryId, path } },
+    create: {
+      projectId: state.projectId,
+      repositoryId: state.repositoryId,
+      path,
+      hash: meta.hash ?? "",
+      size: meta.size ?? 0,
+      language: meta.language ?? "text",
+      ...data,
+    },
+    update: data,
+  });
+  state.known.set(path, { id: file.id, hash: file.hash, status: "failed", lastIndexedAt: file.lastIndexedAt });
+}
+
+/**
+ * Removes a file's vectors, chunks and symbols from every index. Returns
+ * false when the path was not indexed.
+ */
+async function removeFromIndex(state: RunState, path: string): Promise<boolean> {
+  const file = state.known.get(path);
+  if (!file) return false;
+  await deleteVectorsForFile(state.projectId, file.id);
+  // Chunks and symbols cascade from the file row.
+  await prisma().file.deleteMany({ where: { id: file.id } });
+  state.known.delete(path);
+  return true;
+}
+
+/** Stores commit metadata for the newly indexed range (or just the tip). */
+async function recordCommits(
+  repositoryId: string,
+  workspace: string,
+  from: string | null,
+  head: string,
+): Promise<void> {
+  let commits: GitCommit[] = [];
+  if (from && from !== head) commits = await commitRange(workspace, from, head);
+  else if (!from) {
+    const tip = await latestCommit(workspace);
+    if (tip) commits = [tip];
+  }
+  if (commits.length === 0) return;
+  await prisma().commit.createMany({
+    data: commits.map((c) => ({
+      repositoryId,
+      sha: c.sha,
+      message: c.message.slice(0, 2000),
+      author: c.author,
+      authoredAt: c.authoredAt,
+    })),
+    skipDuplicates: true,
+  });
+}
+
+/**
+ * Brings the project's workspace to the tip of its branch and records the
+ * outcome on the repository row. Returns the workspace path.
+ */
+export async function syncProjectRepository(projectId: string): Promise<string> {
+  const db = prisma();
+  const repo = await db.repository.findUnique({ where: { projectId } });
+  if (!repo) throw new Error(`Project ${projectId} has no repository configured`);
   try {
-    const info = await stat(join(workspace, ".git"));
-    exists = info.isDirectory();
-  } catch {
-    exists = false;
+    const workspace = await ensureWorkspace(projectId);
+    const creds = decryptRepoCredentials(repo.credentialsEncrypted);
+    if (await isUsableClone(workspace)) {
+      await fetchAndCheckout(workspace, repo.url, repo.branch, creds);
+    } else {
+      // Missing, or left half-written by an interrupted clone: start clean.
+      await rm(workspace, { recursive: true, force: true });
+      await cloneRepository(workspace, repo.url, repo.branch, creds);
+    }
+    await db.repository.update({
+      where: { id: repo.id },
+      data: { syncStatus: "synced", syncError: null, lastSuccessfulSync: new Date() },
+    });
+    return workspace;
+  } catch (err) {
+    const message = (err as Error).message.slice(0, 2000);
+    await db.repository.update({ where: { id: repo.id }, data: { syncStatus: "error", syncError: message } });
+    await db.project.update({ where: { id: projectId }, data: { status: "error" } });
+    throw err;
   }
-  if (!exists) {
-    await cloneRepository(workspace, url, branch, creds);
-  } else {
-    await fetchBranch(workspace, url, branch, creds);
-    if (await cancelled()) throw new CancelledError();
-    // `git fetch` only moves origin/<branch>; the local branch is stale, so
-    // check the fetched ref out or new remote commits are never seen.
-    await checkoutCommit(workspace, `origin/${branch}`);
-  }
-  return workspace;
 }
-
-export class CancelledError extends Error {
-  constructor() {
-    super("Job cancelled");
-  }
-}
-
-export { createHash };

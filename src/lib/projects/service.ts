@@ -1,7 +1,11 @@
+import { z } from "zod";
+import { env } from "@/lib/env";
 import { badRequest, conflict, notFound } from "@/lib/errors";
+import { isValidBranchName } from "@/lib/git/git";
 import { encryptRepoCredentials } from "@/lib/git/workspace";
 import { enqueueJob } from "@/lib/jobs/queue";
 import { prisma } from "@/lib/prisma";
+import type { Prisma } from "@/generated/prisma/client";
 import type { ProjectProvider } from "@/generated/prisma/enums";
 
 /**
@@ -9,23 +13,78 @@ import type { ProjectProvider } from "@/generated/prisma/enums";
  * applications — one platform instance serves arbitrarily many repositories.
  */
 
-export interface ProjectInput {
-  name: string;
-  description?: string | null;
-  repoUrl: string;
-  provider?: ProjectProvider;
-  defaultBranch?: string;
-  /** Optional HTTPS token / credentials, encrypted at rest. */
-  credentials?: { token: string; username?: string } | null;
-  embedding?: {
-    provider?: string;
-    apiUrl?: string;
-    apiKey?: string;
-    model?: string;
-    dimensions?: number;
-    batchSize?: number;
-  };
-}
+// ── Input schemas (shared by the REST routes) ───────────────────────────────
+
+const branchSchema = z
+  .string()
+  .max(200)
+  .refine(isValidBranchName, "must be a valid git branch name");
+
+const credentialsSchema = z.object({
+  token: z.string().min(1).max(4096),
+  username: z.string().min(1).max(255).optional(),
+});
+
+const httpUrl = z
+  .url({ protocol: /^https?$/ })
+  .max(2048)
+  // Credentials belong in the apiKey field (encrypted at rest), never in the
+  // URL — the URL is stored in plaintext and echoed in project responses.
+  .refine((value) => {
+    try {
+      const url = new URL(value);
+      return !url.username && !url.password;
+    } catch {
+      return false; // the z.url check above already reports the malformed URL
+    }
+  }, "must not embed credentials in the URL");
+
+const embeddingFields = {
+  provider: z.string().min(1).max(100),
+  apiUrl: httpUrl,
+  apiKey: z.string().min(1).max(4096),
+  model: z.string().min(1).max(200),
+  dimensions: z.number().int().positive().max(8192),
+  batchSize: z.number().int().min(1).max(512),
+};
+
+export const createProjectSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  description: z.string().max(2000).nullish(),
+  repoUrl: z.string().min(1).max(2048),
+  provider: z.enum(["github", "gitlab", "bitbucket", "generic"]).optional(),
+  defaultBranch: branchSchema.optional(),
+  credentials: credentialsSchema.nullish(),
+  embedding: z.object(embeddingFields).partial().optional(),
+});
+
+export const updateProjectSchema = z
+  .object({
+    name: z.string().trim().min(1).max(120),
+    description: z.string().max(2000).nullable(),
+    defaultBranch: branchSchema,
+    repoUrl: z.string().min(1).max(2048),
+    /** null removes stored credentials. */
+    credentials: credentialsSchema.nullable(),
+    /** A null field clears that per-project override (falls back to env). */
+    embedding: z
+      .object({
+        provider: embeddingFields.provider.nullable(),
+        apiUrl: embeddingFields.apiUrl.nullable(),
+        apiKey: embeddingFields.apiKey.nullable(),
+        model: embeddingFields.model.nullable(),
+        dimensions: embeddingFields.dimensions.nullable(),
+        batchSize: embeddingFields.batchSize.nullable(),
+      })
+      .partial(),
+  })
+  .partial()
+  .refine((v) => Object.keys(v).length > 0, { message: "No fields to update" });
+
+export type ProjectInput = z.infer<typeof createProjectSchema>;
+export type ProjectUpdate = z.infer<typeof updateProjectSchema>;
+
+// ── Helpers ─────────────────────────────────────────────────────────────────
 
 export function slugify(name: string): string {
   return (
@@ -34,106 +93,143 @@ export function slugify(name: string): string {
       .trim()
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-+|-+$/g, "")
-      .slice(0, 60) || "project"
+      .slice(0, 60)
+      .replace(/-+$/g, "") || "project"
   );
 }
 
+/**
+ * Validates and canonicalizes a repository URL. Accepts http(s), ssh,
+ * scp-style (`git@host:path`), provider shorthand (`github.com/owner/repo`)
+ * and — when ALLOW_LOCAL_REPOS permits — file:// URLs.
+ */
 export function normalizeRepoUrl(url: string): string {
   const trimmed = url.trim();
-  if (/^https?:\/\//i.test(trimmed) || /^git@/i.test(trimmed) || /^ssh:\/\//i.test(trimmed) || /^file:\/\//i.test(trimmed)) {
+  if (/^https?:\/\//i.test(trimmed)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw badRequest("invalid_repo_url", "Repository URL is not a valid URL");
+    }
+    if (parsed.username || parsed.password) {
+      throw badRequest(
+        "invalid_repo_url",
+        "Do not embed credentials in the repository URL; supply them in the credentials field (encrypted at rest)",
+      );
+    }
+    // Store the canonicalised form: WHATWG URL parsing strips tabs/newlines
+    // and encodes spaces, which git's own URL parser would read differently.
+    return parsed.href;
+  }
+  if (/^ssh:\/\/[\w.@:-]+\/\S+$/i.test(trimmed) || /^[\w.-]+@[\w.-]+:[\w./~-]+$/.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^file:\/\/\/\S+$/i.test(trimmed)) {
+    if (!env().ALLOW_LOCAL_REPOS) {
+      throw badRequest(
+        "local_repos_disabled",
+        "file:// repositories are disabled on this instance (set ALLOW_LOCAL_REPOS=true to enable)",
+      );
+    }
     return trimmed;
   }
   // github.com/owner/repo shorthand
-  const match = trimmed.match(/^(github\.com|gitlab\.com|bitbucket\.org)\/([\w.-]+\/[\w.-]+)$/);
+  const match = trimmed.match(/^(github\.com|gitlab\.com|bitbucket\.org)\/[\w.-]+\/[\w.-]+$/);
   if (match) return `https://${match[0]}`;
   throw badRequest("invalid_repo_url", "Repository URL must be http(s), ssh, file, or provider shorthand");
 }
 
-async function uniqueSlug(name: string): Promise<string> {
-  const base = slugify(name);
-  const existing = await prisma().project.findUnique({ where: { slug: base } });
-  if (!existing) return base;
-  for (let i = 2; i < 100; i++) {
-    const candidate = `${base}-${i}`;
-    const taken = await prisma().project.findUnique({ where: { slug: candidate } });
-    if (!taken) return candidate;
+function guessProvider(url: string): ProjectProvider {
+  if (/[/@]github\.com[/:]/i.test(url)) return "github";
+  if (/[/@]gitlab\.com[/:]/i.test(url)) return "gitlab";
+  if (/[/@]bitbucket\.org[/:]/i.test(url)) return "bitbucket";
+  return "generic";
+}
+
+function isUniqueViolation(err: unknown, field: string): boolean {
+  const e = err as {
+    code?: string;
+    meta?: {
+      target?: unknown;
+      // Prisma 7 with a driver adapter reports the constraint here instead
+      // of `target`: meta.driverAdapterError.cause.constraint.index is the
+      // Postgres index name (e.g. "project_slug_key").
+      driverAdapterError?: { cause?: { constraint?: { index?: string } } };
+    };
+  };
+  if (e?.code !== "P2002") return false;
+  const index = e.meta?.driverAdapterError?.cause?.constraint?.index;
+  if (index) return index.includes(field);
+  const target = e.meta?.target;
+  if (Array.isArray(target)) return target.includes(field);
+  return typeof target === "string" && target.includes(field);
+}
+
+// ── CRUD ────────────────────────────────────────────────────────────────────
+
+export async function createProject(input: ProjectInput) {
+  const db = prisma();
+  const url = normalizeRepoUrl(input.repoUrl);
+  const provider = input.provider ?? guessProvider(url);
+  const branch = input.defaultBranch || "main";
+  if (!isValidBranchName(branch)) throw badRequest("invalid_branch", "Invalid branch name");
+  const credentialsEncrypted = input.credentials?.token
+    ? encryptRepoCredentials({ token: input.credentials.token, username: input.credentials.username })
+    : null;
+  const embeddingApiKeyEnc = input.embedding?.apiKey
+    ? encryptRepoCredentials({ token: input.embedding.apiKey })
+    : null;
+
+  const base = slugify(input.name);
+  // The unique index on slug arbitrates concurrent creates; retry with a suffix.
+  for (let attempt = 1; attempt <= 50; attempt++) {
+    const slug = attempt === 1 ? base : `${base.slice(0, 56)}-${attempt}`;
+    try {
+      return await db.project.create({
+        data: {
+          name: input.name.trim(),
+          slug,
+          description: input.description ?? null,
+          provider,
+          repoUrl: url,
+          defaultBranch: branch,
+          embeddingProvider: input.embedding?.provider,
+          embeddingApiUrl: input.embedding?.apiUrl,
+          embeddingApiKeyEnc,
+          embeddingModel: input.embedding?.model,
+          embeddingDimensions: input.embedding?.dimensions,
+          embeddingBatchSize: input.embedding?.batchSize,
+          repository: {
+            create: { provider, url, branch, credentialsEncrypted },
+          },
+        },
+        include: { repository: true },
+      });
+    } catch (err) {
+      if (!isUniqueViolation(err, "slug")) throw err;
+    }
   }
   throw conflict("slug_exhausted", "Could not generate a unique project slug");
 }
 
-export async function createProject(input: ProjectInput) {
-  const db = prisma();
-  const provider = input.provider ?? guessProvider(input.repoUrl);
-  const url = normalizeRepoUrl(input.repoUrl);
-  const slug = await uniqueSlug(input.name);
-  const credentialsEncrypted = input.credentials?.token
-    ? encryptRepoCredentials({ token: input.credentials.token, username: input.credentials.username })
-    : null;
-
-  const project = await db.project.create({
-    data: {
-      name: input.name.trim(),
-      slug,
-      description: input.description ?? null,
-      provider,
-      repoUrl: url,
-      defaultBranch: input.defaultBranch || "main",
-      embeddingProvider: input.embedding?.provider,
-      embeddingApiUrl: input.embedding?.apiUrl,
-      embeddingModel: input.embedding?.model,
-      embeddingDimensions: input.embedding?.dimensions,
-      embeddingBatchSize: input.embedding?.batchSize,
-      repository: {
-        create: {
-          provider,
-          url,
-          branch: input.defaultBranch || "main",
-          credentialsEncrypted,
-        },
-      },
-    },
-    include: { repository: true },
-  });
-  return project;
-}
-
-function guessProvider(url: string): ProjectProvider {
-  if (/github\.com/i.test(url)) return "github";
-  if (/gitlab\.com/i.test(url)) return "gitlab";
-  if (/bitbucket\.org/i.test(url)) return "bitbucket";
-  return "generic";
-}
-
-export interface ProjectUpdate {
-  name?: string;
-  description?: string | null;
-  defaultBranch?: string;
-  repoUrl?: string;
-  credentials?: { token?: string; username?: string } | null;
-  embedding?: {
-    provider?: string;
-    apiUrl?: string;
-    apiKey?: string;
-    model?: string;
-    dimensions?: number;
-    batchSize?: number;
-  };
-}
-
 export async function updateProject(projectId: string, input: ProjectUpdate) {
   const db = prisma();
-  const project = await db.project.findUnique({
-    where: { id: projectId },
-    include: { repository: true },
-  });
-  if (!project) throw notFound("project_not_found", "Project not found");
+  // The REST schema validates this too; direct callers get the same guard
+  // createProject applies.
+  if (input.defaultBranch !== undefined && !isValidBranchName(input.defaultBranch)) {
+    throw badRequest("invalid_branch", "Invalid branch name");
+  }
+  const url = input.repoUrl !== undefined ? normalizeRepoUrl(input.repoUrl) : undefined;
 
-  const data: Record<string, unknown> = {
-    ...(input.name !== undefined ? { name: input.name.trim() } : {}),
-    ...(input.description !== undefined ? { description: input.description } : {}),
-    ...(input.defaultBranch !== undefined ? { defaultBranch: input.defaultBranch } : {}),
-    ...(input.repoUrl !== undefined ? { repoUrl: normalizeRepoUrl(input.repoUrl) } : {}),
-  };
+  const data: Prisma.ProjectUpdateInput = {};
+  if (input.name !== undefined) data.name = input.name.trim();
+  if (input.description !== undefined) data.description = input.description;
+  if (input.defaultBranch !== undefined) data.defaultBranch = input.defaultBranch;
+  if (url !== undefined) {
+    data.repoUrl = url;
+    data.provider = guessProvider(url);
+  }
   const embedding = input.embedding;
   if (embedding) {
     if (embedding.provider !== undefined) data.embeddingProvider = embedding.provider;
@@ -144,73 +240,126 @@ export async function updateProject(projectId: string, input: ProjectUpdate) {
     if (embedding.model !== undefined) data.embeddingModel = embedding.model;
     if (embedding.dimensions !== undefined) data.embeddingDimensions = embedding.dimensions;
     if (embedding.batchSize !== undefined) data.embeddingBatchSize = embedding.batchSize;
+
+    // Vectors from different models are not comparable. A model or dimension
+    // change starts a new embedding version: search ignores the old vectors
+    // and a `reembed` job replaces them.
+    const current = await db.project.findUnique({
+      where: { id: projectId },
+      select: { embeddingModel: true, embeddingDimensions: true, embeddingVersion: true },
+    });
+    if (!current) throw notFound("project_not_found", "Project not found");
+    const modelChanged = embedding.model !== undefined && embedding.model !== current.embeddingModel;
+    const dimensionsChanged =
+      embedding.dimensions !== undefined && embedding.dimensions !== current.embeddingDimensions;
+    if (modelChanged || dimensionsChanged) {
+      data.embeddingVersion = (current.embeddingVersion ?? env().EMBEDDING_VERSION) + 1;
+    }
   }
 
-  const updated = await db.project.update({
-    where: { id: projectId },
-    data,
-    include: { repository: true },
-  });
-
-  // Repository mirror (branch / url / credentials).
-  const repoData: Record<string, unknown> = {};
-  if (input.defaultBranch !== undefined) repoData.branch = input.defaultBranch;
-  if (input.repoUrl !== undefined) repoData.url = normalizeRepoUrl(input.repoUrl);
+  // The repository row mirrors branch / url / credentials.
+  const repo: Prisma.RepositoryUpdateInput = {};
+  if (input.defaultBranch !== undefined) repo.branch = input.defaultBranch;
+  if (url !== undefined) {
+    repo.url = url;
+    repo.provider = guessProvider(url);
+    // A different repository shares no history with the indexed commit.
+    repo.lastKnownCommit = null;
+  }
   if (input.credentials !== undefined) {
-    repoData.credentialsEncrypted = input.credentials?.token
-      ? encryptRepoCredentials({
-          token: input.credentials.token,
-          username: input.credentials.username,
-        })
+    repo.credentialsEncrypted = input.credentials
+      ? encryptRepoCredentials({ token: input.credentials.token, username: input.credentials.username })
       : null;
   }
-  if (Object.keys(repoData).length > 0 && updated.repository) {
-    await db.repository.update({
-      where: { id: updated.repository.id },
-      data: repoData,
+  if (Object.keys(repo).length > 0) data.repository = { update: repo };
+
+  try {
+    return await db.project.update({
+      where: { id: projectId },
+      data,
+      include: { repository: true },
     });
+  } catch (err) {
+    if ((err as { code?: string })?.code === "P2025") throw notFound("project_not_found", "Project not found");
+    throw err;
   }
-  return updated;
 }
 
+/** Enqueues asynchronous teardown (vectors, workspace, rows) in the worker. */
 export async function deleteProject(projectId: string): Promise<string> {
-  // Async cleanup: vectors, workspace, rows — runs in the worker.
-  return enqueueJob(projectId, "delete_project", { dedupe: true });
+  // Enqueue the teardown FIRST. If Redis is down, enqueueJob throws (503)
+  // with the project — and every other job — untouched. Cancelling first
+  // would leave the project's jobs cancelled with no teardown enqueued.
+  const jobId = await enqueueJob(projectId, "delete_project", { dedupe: true });
+  try {
+    // Stop work that would otherwise race the teardown. Best effort: the
+    // worker serialises jobs per project (a running job finishes or stops
+    // at its next cancellation checkpoint before the teardown is claimed,
+    // and a queued job whose row was cascade-deleted is skipped), so a
+    // failed cancel can waste work but cannot corrupt the teardown.
+    await prisma().job.updateMany({
+      where: { projectId, status: { in: ["queued", "running"] }, type: { not: "delete_project" } },
+      data: { status: "cancelled", stage: "cancelled", completedAt: new Date() },
+    });
+  } catch {
+    // The teardown is already enqueued; still report success.
+  }
+  return jobId;
 }
 
-export async function listProjects(includeStats = false) {
+export async function listProjects(opts: { includeStats?: boolean; projectId?: string } = {}) {
   const db = prisma();
   const projects = await db.project.findMany({
-    orderBy: { name: "asc" },
+    where: opts.projectId ? { id: opts.projectId } : undefined,
+    // id tie-break: projects sharing a name must list in a stable order.
+    orderBy: [{ name: "asc" }, { id: "asc" }],
     include: { repository: true },
   });
-  if (!includeStats) {
-    return projects.map((p) => projectToDto(p));
-  }
-  const stats = await Promise.all(
-    projects.map(async (p) => {
-      const [files, symbols, chunks, jobs] = await Promise.all([
-        db.file.count({ where: { projectId: p.id, status: "indexed" } }),
-        db.symbol.count({ where: { projectId: p.id } }),
-        db.chunk.count({ where: { projectId: p.id } }),
-        db.job.count({ where: { projectId: p.id, status: { in: ["queued", "running"] } } }),
-      ]);
-      return { projectId: p.id, files, symbols, chunks, activeJobs: jobs };
-    }),
-  );
-  return projects.map((p, i) => ({ ...projectToDto(p), stats: stats[i] }));
+  if (!opts.includeStats) return projects.map((p) => projectToDto(p));
+
+  const ids = projects.map((p) => p.id);
+  const byProject = { by: ["projectId"] as ["projectId"], _count: true as const };
+  const [files, symbols, chunks, jobs] = await Promise.all([
+    db.file.groupBy({ ...byProject, where: { projectId: { in: ids }, status: "indexed" } }),
+    db.symbol.groupBy({ ...byProject, where: { projectId: { in: ids } } }),
+    db.chunk.groupBy({ ...byProject, where: { projectId: { in: ids } } }),
+    db.job.groupBy({ ...byProject, where: { projectId: { in: ids }, status: { in: ["queued", "running"] } } }),
+  ]);
+  const count = (rows: { projectId: string | null; _count: number }[], id: string) =>
+    rows.find((r) => r.projectId === id)?._count ?? 0;
+  return projects.map((p) => ({
+    ...projectToDto(p),
+    stats: {
+      projectId: p.id,
+      files: count(files, p.id),
+      symbols: count(symbols, p.id),
+      chunks: count(chunks, p.id),
+      activeJobs: count(jobs, p.id),
+    },
+  }));
 }
 
 export async function requireProjectByIdOrSlug(idOrSlug: string) {
-  const project = await prisma().project.findFirst({
-    where: { OR: [{ id: idOrSlug }, { slug: idOrSlug }] },
+  const db = prisma();
+  // IDs are primary: a slug crafted to equal another project's id must not
+  // make the lookup nondeterministic (findFirst over an OR has no order).
+  const byId = await db.project.findUnique({
+    where: { id: idOrSlug },
     include: { repository: true },
   });
-  if (!project) throw notFound("project_not_found", "Project not found");
-  return project;
+  if (byId) return byId;
+  const bySlug = await db.project.findUnique({
+    where: { slug: idOrSlug },
+    include: { repository: true },
+  });
+  if (!bySlug) throw notFound("project_not_found", "Project not found");
+  return bySlug;
 }
 
-export function projectToDto(project: Awaited<ReturnType<typeof requireProjectByIdOrSlug>>) {
+export type ProjectWithRepository = Awaited<ReturnType<typeof requireProjectByIdOrSlug>>;
+
+/** Public representation of a project. Never includes secrets. */
+export function projectToDto(project: ProjectWithRepository) {
   return {
     id: project.id,
     name: project.name,
@@ -224,10 +373,12 @@ export function projectToDto(project: Awaited<ReturnType<typeof requireProjectBy
     updatedAt: project.updatedAt,
     embedding: {
       provider: project.embeddingProvider,
+      apiUrl: project.embeddingApiUrl,
       model: project.embeddingModel,
       dimensions: project.embeddingDimensions,
       batchSize: project.embeddingBatchSize,
       version: project.embeddingVersion,
+      hasApiKey: !!project.embeddingApiKeyEnc,
     },
     repository: project.repository
       ? {

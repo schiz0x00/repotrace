@@ -43,6 +43,74 @@ describe.runIf(run)("auth + api-key scoping", () => {
     resetEnvCache();
   });
 
+  it("concurrent first-user signups leave exactly one account", async (ctx) => {
+    const { auth } = await import("@/lib/auth");
+    const { prisma } = await import("@/lib/prisma");
+    // The race exists only against an empty user table. A shared database
+    // that already holds an operator account cannot exercise it without
+    // deleting that account, so skip there instead of wiping users.
+    if ((await prisma().user.count()) !== 0) {
+      ctx.skip("requires an empty user table (fresh database)");
+      return;
+    }
+    setSignupMode("first-user");
+    const db = prisma();
+    // Emails of every account this test may create, fixed up front so the
+    // finally cleanup below can delete by them alone: it can never remove
+    // an account that existed before the test (the empty-table guard above
+    // means there is none, but the filter keeps that true by construction),
+    // and it still runs when an assertion fails before the survivor could
+    // be recorded in `userIds` — cleanup must not depend on the test
+    // passing, or a failed run leaks a racer account into the shared
+    // database and makes every later run skip this test.
+    const racerEmails = Array.from({ length: 6 }, (_, i) => `race-${randomSuffix()}-${i}@example.com`);
+    try {
+      // Force the race window open: without help, each signup's password
+      // hash staggers the inserts enough that the before-hook count usually
+      // serializes them by accident. A trigger that sleeps before each user
+      // row lands guarantees every racer passes the count check before any
+      // of them commits — exactly the interleaving the after hook must fix.
+      await db.$executeRawUnsafe(`DROP TRIGGER IF EXISTS repotrace_test_delay_trigger ON "user"`);
+      await db.$executeRawUnsafe(`DROP FUNCTION IF EXISTS repotrace_test_delay()`);
+      await db.$executeRawUnsafe(
+        `CREATE FUNCTION repotrace_test_delay() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.25); RETURN NEW; END; $$`,
+      );
+      await db.$executeRawUnsafe(
+        `CREATE TRIGGER repotrace_test_delay_trigger BEFORE INSERT ON "user" FOR EACH ROW EXECUTE FUNCTION repotrace_test_delay()`,
+      );
+      const attempts = racerEmails.map((email, i) => ({
+        name: `Racer ${i}`,
+        email,
+        password: "Repotrace-Test-123!",
+      }));
+      const results = await Promise.allSettled(attempts.map((body) => auth.api.signUpEmail({ body })));
+      const fulfilled = results.filter((r) => r.status === "fulfilled");
+      expect(fulfilled).toHaveLength(1);
+      for (const r of results) {
+        if (r.status === "rejected") {
+          expect((r.reason as Error).message).toMatch(/Registration is disabled/);
+        }
+      }
+      expect(await prisma().user.count()).toBe(1);
+      const survivor = await prisma().user.findFirstOrThrow();
+      userIds.push(survivor.id);
+    } finally {
+      setSignupMode("open");
+      try {
+        // Remove every racer account still present (the survivor included,
+        // and any account an assertion failure stranded before it was
+        // recorded above), then drop the trigger/function. Errors here are
+        // swallowed so cleanup can never mask the test's own failure.
+        await db.user.deleteMany({ where: { email: { in: racerEmails } } }).catch(() => undefined);
+      } finally {
+        await db
+          .$executeRawUnsafe(`DROP TRIGGER IF EXISTS repotrace_test_delay_trigger ON "user"`)
+          .catch(() => undefined);
+        await db.$executeRawUnsafe(`DROP FUNCTION IF EXISTS repotrace_test_delay()`).catch(() => undefined);
+      }
+    }
+  });
+
   it("signs up, signs in and verifies the session", async () => {
     const { auth } = await import("@/lib/auth");
     const email = `user-${randomSuffix()}@example.com`;
@@ -67,7 +135,7 @@ describe.runIf(run)("auth + api-key scoping", () => {
 
     const session = await auth.api.getSession({ headers: new Headers({ cookie }) });
     expect(session).not.toBeNull();
-    expect(session!.user.id).toBe(userIds[0]);
+    expect(session!.user.id).toBe(created.user.id);
   });
 
   it("rejects registration outright when SIGNUP_MODE=closed", async () => {

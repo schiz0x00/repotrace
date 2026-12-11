@@ -2,7 +2,12 @@
   "name": "repotrace",
   "version": "0.1.0",
   "private": true,
+  "description": "Self-hosted code-intelligence platform: hybrid semantic, lexical, and structural search over indexed Git repositories, served via REST API, MCP server, and web dashboard.",
   "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/schiz0x00/repotrace.git"
+  },
   "engines": {
     "node": ">=22"
   },

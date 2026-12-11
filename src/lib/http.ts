@@ -1,4 +1,5 @@
 import { AppError, badRequest, errorBody, statusOf } from "@/lib/errors";
+import { redactCredentials } from "@/lib/git/git";
 
 /**
  * Every JSON body this API accepts is a small configuration object (the
@@ -8,7 +9,17 @@ import { AppError, badRequest, errorBody, statusOf } from "@/lib/errors";
  */
 export const MAX_JSON_BODY_BYTES = 1024 * 1024;
 
-async function readBodyText(request: Request): Promise<string> {
+/**
+ * Reads a request body as text while streaming, cancelling the reader and
+ * throwing `413 payload_too_large` as soon as the body exceeds `limitBytes`
+ * (default {@link MAX_JSON_BODY_BYTES}) instead of buffering it whole.
+ * Shared by the REST JSON parser and the MCP endpoint (which re-wraps the
+ * capped text in a fresh Request for its transport).
+ */
+export async function readCappedBodyText(
+  request: Request,
+  limitBytes: number = MAX_JSON_BODY_BYTES,
+): Promise<string> {
   const body = request.body;
   if (!body) return "";
   const reader = body.getReader();
@@ -18,13 +29,9 @@ async function readBodyText(request: Request): Promise<string> {
     const { done, value } = await reader.read();
     if (done) break;
     total += value.byteLength;
-    if (total > MAX_JSON_BODY_BYTES) {
+    if (total > limitBytes) {
       await reader.cancel().catch(() => undefined);
-      throw new AppError(
-        413,
-        "payload_too_large",
-        `Request body exceeds the ${MAX_JSON_BODY_BYTES}-byte limit`,
-      );
+      throw new AppError(413, "payload_too_large", `Request body exceeds the ${limitBytes}-byte limit`);
     }
     chunks.push(value);
   }
@@ -46,7 +53,12 @@ export function route(handler: RouteHandler): RouteHandler {
       const status = statusOf(err);
       if (status >= 500) {
         const { pathname } = new URL(request.url);
-        console.error(`[route:error] ${request.method} ${pathname} -> ${(err as Error)?.message ?? err}`);
+        // Redact URL userinfo (redis://user:pass@…, https://token@…): driver
+        // and client errors can embed connection strings, and logs must
+        // never become a credential store (same rule as worker errors).
+        console.error(
+          `[route:error] ${request.method} ${pathname} -> ${redactCredentials(String((err as Error)?.message ?? err))}`,
+        );
       }
       return Response.json(errorBody(err), { status });
     }
@@ -62,7 +74,7 @@ export function json(data: unknown, status = 200): Response {
  * when the body exceeds {@link MAX_JSON_BODY_BYTES}.
  */
 export async function jsonBody(request: Request): Promise<unknown> {
-  const text = await readBodyText(request);
+  const text = await readCappedBodyText(request);
   try {
     return JSON.parse(text);
   } catch {
@@ -72,7 +84,7 @@ export async function jsonBody(request: Request): Promise<unknown> {
 
 /** Like {@link jsonBody}, but an empty body is treated as `{}`. */
 export async function optionalJsonBody(request: Request): Promise<unknown> {
-  const text = await readBodyText(request);
+  const text = await readCappedBodyText(request);
   if (!text.trim()) return {};
   try {
     return JSON.parse(text);

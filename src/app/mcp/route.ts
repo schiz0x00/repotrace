@@ -1,7 +1,8 @@
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { authenticateRequest, type Principal } from "@/lib/authn";
 import { createMcpServer } from "@/lib/mcp/server";
-import { AppError, errorBody, forbidden, statusOf, unauthorized } from "@/lib/errors";
+import { errorBody, forbidden, statusOf, unauthorized } from "@/lib/errors";
+import { readCappedBodyText } from "@/lib/http";
 import pkg from "../../../package.json";
 
 /**
@@ -39,36 +40,12 @@ async function requireApiKeyPrincipal(request: Request): Promise<Principal> {
 
 /**
  * MCP messages are small JSON-RPC payloads; cap the raw body (enforced
- * while streaming) before handing over to the transport, whose `req.json()`
- * would otherwise buffer an unbounded request from any API-key holder —
- * the same 1 MiB bound the REST JSON parser applies. The capped text is
+ * while streaming, via the shared `readCappedBodyText` 1 MiB bound) before
+ * handing over to the transport, whose `req.json()` would otherwise buffer
+ * an unbounded request from any API-key holder. The capped text is
  * re-wrapped in a fresh Request so the transport still parses it (and
  * produces its own JSON-RPC errors) exactly as before.
  */
-const MAX_MCP_BODY_BYTES = 1024 * 1024;
-
-async function readCappedBodyText(request: Request): Promise<string> {
-  const body = request.body;
-  if (!body) return "";
-  const reader = body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > MAX_MCP_BODY_BYTES) {
-      await reader.cancel().catch(() => undefined);
-      throw new AppError(
-        413,
-        "payload_too_large",
-        `Request body exceeds the ${MAX_MCP_BODY_BYTES}-byte limit`,
-      );
-    }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks).toString("utf8");
-}
 
 export async function POST(request: Request): Promise<Response> {
   try {

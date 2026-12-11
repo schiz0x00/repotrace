@@ -70,6 +70,19 @@ describe("route", () => {
     expect(spy).toHaveBeenCalled();
   });
 
+  it("redacts URL credentials from the server-side log line", async () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const handler = route(async () => {
+      throw new Error("connect failed: redis://operator:s3cr3tpass@redis.internal:6379/0");
+    });
+    const res = await handler(new Request("http://localhost/api/v1/projects"));
+    expect(res.status).toBe(500);
+    const logged = spy.mock.calls.flat().join("\n");
+    expect(logged).not.toContain("s3cr3tpass");
+    expect(logged).not.toContain("operator");
+    expect(logged).toContain("***@redis.internal");
+  });
+
   it("passes successful responses through untouched", async () => {
     const handler = route(async () => Response.json({ ok: true }, { status: 201 }));
     const res = await handler(new Request("http://localhost/api"));

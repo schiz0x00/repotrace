@@ -1,14 +1,47 @@
 name: repotrace
 
+# POSTGRES_PASSWORD must be set in .env; Compose refuses to start without it
+# rather than silently using a default password.
+x-app-env: &app-env
+  # Containers always run in production mode, whatever .env says: the
+  # developer-oriented NODE_ENV=development in .env.example would otherwise
+  # enable file:// repositories and console-logged password-reset links.
+  NODE_ENV: production
+  DATABASE_URL: postgresql://repotrace:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env (see .env.example)}@postgres:5432/repotrace
+  REDIS_URL: redis://redis:6379
+  QDRANT_URL: http://qdrant:6333
+
+x-app-service: &app-service
+  # tini as PID 1: forwards signals to the direct `node` child process and
+  # reaps zombies. Commands below invoke node directly (no npm, no shell),
+  # so `docker stop` reaches each process's own shutdown handler.
+  init: true
+  # Reach an embedding server running on the Docker host (e.g. Ollama) as
+  # http://host.docker.internal:<port>/v1 from inside the containers. The
+  # host server must listen on a non-loopback interface for this to work.
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  build:
+    context: .
+    dockerfile: Dockerfile
+  env_file:
+    - path: .env
+      required: false
+  environment: *app-env
+  # No workspace volume here: only the worker reads/writes clones (see the
+  # worker service). The web app and the migrate one-shot must not need
+  # access to indexed source material on disk.
+
 services:
   postgres:
     image: postgres:17-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_USER: repotrace
-      POSTGRES_PASSWORD: repotrace
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env (see .env.example)}
       POSTGRES_DB: repotrace
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -19,22 +52,27 @@ services:
 
   qdrant:
     image: qdrant/qdrant:v1.19.0
+    restart: unless-stopped
     ports:
-      - "6333:6333"
-      - "6334:6334"
+      # REST only: the app uses the REST client, so the gRPC port (6334)
+      # is not published. Container-to-container traffic uses the compose
+      # network either way.
+      - "127.0.0.1:6333:6333"
     volumes:
       - qdrantdata:/qdrant/storage
     healthcheck:
-      test: ["CMD-SHELL", "curl -fs http://localhost:6333/healthz || exit 1"]
+      # The qdrant image has no curl; probe the REST port over TCP instead.
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
       interval: 2s
       timeout: 5s
       retries: 30
 
   redis:
     image: redis:7-alpine
+    restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redisdata:/data
     healthcheck:
@@ -43,17 +81,22 @@ services:
       timeout: 5s
       retries: 30
 
+  # One-shot: applies migrations, then exits. App and worker wait for success
+  # so a fresh `docker compose up` never starts against an empty database.
+  migrate:
+    <<: *app-service
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["npx", "prisma", "migrate", "deploy"]
+
   app:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    env_file: .env
-    environment:
-      DATABASE_URL: postgresql://repotrace:repotrace@postgres:5432/repotrace
-      REDIS_URL: redis://redis:6379
-      QDRANT_URL: http://qdrant:6333
+    <<: *app-service
     ports:
-      - "3000:3000"
+      # Loopback only by default: reach the app through a TLS reverse
+      # proxy on this host (see SECURITY.md). To expose it directly,
+      # drop the 127.0.0.1: prefix — only behind a proxy or firewall.
+      - "127.0.0.1:3000:3000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -61,19 +104,16 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    volumes:
-      - ./data:/app/data
-    command: ["npm", "run", "start"]
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    # Same entry point the Dockerfile CMD uses (node_modules/.bin/next is a
+    # shim to this file); spelled out so no npm wrapper sits above the server.
+    command: ["node", "node_modules/next/dist/bin/next", "start"]
+    # Healthcheck is inherited from the Dockerfile (GET /api/v1/health).
 
   worker:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    env_file: .env
-    environment:
-      DATABASE_URL: postgresql://repotrace:repotrace@postgres:5432/repotrace
-      REDIS_URL: redis://redis:6379
-      QDRANT_URL: http://qdrant:6333
+    <<: *app-service
     depends_on:
       postgres:
         condition: service_healthy
@@ -81,11 +121,27 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      disable: true
     volumes:
-      - ./data:/app/data
-    command: ["npm", "run", "worker"]
+      # Named volume (not a bind mount): Docker would create a missing ./data
+      # owned by root, and the non-root worker could not write workspaces.
+      - appdata:/app/data
+    # `node --import tsx` registers tsx's loader in-process: the worker is
+    # the direct child of init, so SIGTERM reaches its shutdown handler
+    # (the tsx CLI wrapper process would intercept it). Local dev keeps
+    # using `npm run worker` (package.json).
+    command: ["node", "--import", "tsx", "src/worker/index.ts"]
+    # The worker's shutdown path allows up to 30s for in-flight jobs
+    # (SHUTDOWN_GRACE_MS in src/worker/index.ts, then a forced close);
+    # the default 10s stop grace would SIGKILL it mid-shutdown.
+    stop_grace_period: 45s
 
 volumes:
   pgdata:
   qdrantdata:
   redisdata:
+  appdata:

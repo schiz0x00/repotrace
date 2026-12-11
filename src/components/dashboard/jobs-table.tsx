@@ -5,7 +5,7 @@ import { Progress, ProgressValue } from "@/components/ui/progress"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { CircleAlertIcon } from "lucide-react"
 import type { JobDto } from "@/components/dashboard/types"
-import { formatRelative, shortId } from "@/components/dashboard/types"
+import { formatRelative, jobResultSummary, shortId } from "@/components/dashboard/types"
 
 const STATUS_VARIANT: Record<string, "default" | "secondary" | "outline" | "destructive"> = {
   queued: "secondary",
@@ -62,7 +62,10 @@ export function JobsTable({
                 )}
               </TableCell>
             )}
-            <TableCell className="text-muted-foreground">{jobTypeLabel(job.type)}</TableCell>
+            <TableCell className="text-muted-foreground">
+              {jobTypeLabel(job.type)}
+              {jobResultSummary(job) && <div className="text-xs">{jobResultSummary(job)}</div>}
+            </TableCell>
             <TableCell>
               <Badge variant={STATUS_VARIANT[job.status] ?? "outline"}>{job.status}</Badge>
             </TableCell>

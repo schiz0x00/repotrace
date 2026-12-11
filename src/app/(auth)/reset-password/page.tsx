@@ -37,15 +37,22 @@ function ResetPasswordForm() {
 
   const onSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (pending) return
     if (password !== confirm) {
       setError("Passwords do not match.")
       return
     }
     setPending(true)
     setError(null)
-    const { error } = await authClient().resetPassword({ newPassword: password, token })
-    if (error) {
-      setError(errorMessage(error))
+    try {
+      const { error } = await authClient().resetPassword({ newPassword: password, token })
+      if (error) {
+        setError(errorMessage(error))
+        setPending(false)
+        return
+      }
+    } catch (err) {
+      setError(errorMessage(err))
       setPending(false)
       return
     }
@@ -54,7 +61,7 @@ function ResetPasswordForm() {
 
   if (!token) {
     return (
-      <div className="gap-1.5! flex-col!">
+      <div className="flex gap-1.5! flex-col!">
         <CardHeader>
           <CardTitle>Reset your password</CardTitle>
           <CardDescription>This link is missing its reset token.</CardDescription>
@@ -75,7 +82,7 @@ function ResetPasswordForm() {
   }
 
   return (
-    <form onSubmit={onSubmit} className="gap-1.5! flex-col!">
+    <form onSubmit={onSubmit} className="flex gap-1.5! flex-col!">
       <CardHeader>
         <CardTitle>Set a new password</CardTitle>
         <CardDescription>Choose a strong password you don&apos;t use elsewhere.</CardDescription>

@@ -1,14 +1,12 @@
-import { headers } from "next/headers"
+import type { Metadata } from "next"
+import { env } from "@/lib/env"
 import { MCPInstall } from "@/components/dashboard/mcp-install"
 
-export const metadata = {
+export const metadata: Metadata = {
   title: "Install MCP — Repotrace",
 }
 
-export default async function InstallPage() {
-  const h = await headers()
-  const proto = h.get("x-forwarded-proto") ?? "http"
-  const host = h.get("x-forwarded-host") ?? h.get("host") ?? "localhost:3000"
-  const origin = `${proto}://${host}`.replace(/\/+$/, "")
+export default function InstallPage() {
+  const origin = env().BETTER_AUTH_URL.replace(/\/+$/, "")
   return <MCPInstall origin={origin} />
 }

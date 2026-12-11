@@ -1,11 +1,9 @@
 "use client"
 
-import * as React from "react"
 import Link from "next/link"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { Badge } from "@/components/ui/badge"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { CopyIcon, CheckIcon, PlugZapIcon } from "lucide-react"
 
@@ -27,7 +25,7 @@ function buildPrompt(origin: string): string {
   return `You are connected to a Repotrace MCP server — a code-intelligence backend that has indexed a set of git repositories and can answer questions about their code.
 
 MCP SERVER URL: ${origin}/mcp
-AUTHENTICATION: send the header \`Authorization: Bearer rt_<API_KEY>\` on every MCP request. Obtain an API key (it starts with rt_) from the Repotrace dashboard: Settings → API Keys → New key.
+AUTHENTICATION: send the header \`Authorization: Bearer rt_<API_KEY>\` on every MCP request. Obtain an API key (it starts with rt_) from the Repotrace dashboard: Settings → API keys → Create API key.
 
 If you are being wired into an MCP-capable client (Claude Code, Cursor, Cline, …), register the server as a Streamable HTTP MCP server:
 
@@ -35,7 +33,7 @@ If you are being wired into an MCP-capable client (Claude Code, Cursor, Cline, �
 
 (In Cursor: Settings → MCP → Add new server → Server URL ${origin}/mcp with header Authorization: Bearer rt_<API_KEY>.)
 
-TOOLS AVAILABLE (every tool takes a \`project\` argument = the project slug or id):
+TOOLS AVAILABLE (project-scoped tools take a \`project\` argument = the project slug or id; \`list_projects\` takes none, and a project-scoped API key may omit \`project\`):
 ${TOOLS.map(([name, desc]) => `- ${name} — ${desc}`).join("\n")}
 
 WORKFLOW:
@@ -112,7 +110,7 @@ export function MCPInstall({ origin }: { origin: string }) {
       <Card>
         <CardHeader>
           <CardTitle>Tools</CardTitle>
-          <CardDescription>Every tool requires a <code>project</code> argument (slug or id).</CardDescription>
+          <CardDescription>Project-scoped tools take a <code>project</code> argument (slug or id); <code>list_projects</code> takes none, and a project-scoped API key may omit <code>project</code>.</CardDescription>
         </CardHeader>
         <CardContent className="p-0!">
           <Table>

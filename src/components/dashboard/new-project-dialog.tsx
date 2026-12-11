@@ -50,59 +50,106 @@ export function NewProjectDialog() {
     setPending(false)
   }
 
+  // Ref guard (not just `pending` state): two rapid submits before React
+  // re-renders would otherwise both pass the state check and create a
+  // duplicate project (the slug retry just suffixes it).
+  const submitInFlight = React.useRef(false)
+
   const onSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (pending || submitInFlight.current) return
+    submitInFlight.current = true
     const form = new FormData(event.currentTarget)
-    const embedding = {
-      provider: form.get("embeddingProvider") as string | undefined,
-      apiUrl: (form.get("embeddingApiUrl") as string | undefined) ?? undefined,
-      apiKey: (form.get("embeddingApiKey") as string | undefined) ?? undefined,
-      model: form.get("embeddingModel") as string | undefined,
-      dimensions: (form.get("embeddingDimensions") as string | undefined)
-        ? Number(form.get("embeddingDimensions"))
-        : undefined,
-      batchSize: (form.get("embeddingBatchSize") as string | undefined)
-        ? Number(form.get("embeddingBatchSize"))
-        : undefined,
+    const text = (name: string) => {
+      const value = form.get(name)
+      return typeof value === "string" ? value.trim() : ""
     }
-    const credentials = (form.get("token") as string | undefined)?.trim()
+    const dimensionsRaw = text("embeddingDimensions")
+    const dimensions = dimensionsRaw ? Number(dimensionsRaw) : undefined
+    if (dimensions !== undefined && !Number.isInteger(dimensions)) {
+      setError("Embedding dimensions must be a whole number.")
+      submitInFlight.current = false
+      return
+    }
+    const batchSizeRaw = text("embeddingBatchSize")
+    const batchSize = batchSizeRaw ? Number(batchSizeRaw) : undefined
+    if (batchSize !== undefined && !Number.isInteger(batchSize)) {
+      setError("Embedding batch size must be a whole number.")
+      submitInFlight.current = false
+      return
+    }
+    const embedding: Record<string, string | number> = {}
+    const provider = text("embeddingProvider")
+    if (provider) embedding.provider = provider
+    const apiUrl = text("embeddingApiUrl")
+    if (apiUrl) embedding.apiUrl = apiUrl
+    const apiKey = text("embeddingApiKey")
+    if (apiKey) embedding.apiKey = apiKey
+    const model = text("embeddingModel")
+    if (model) embedding.model = model
+    if (dimensions !== undefined) embedding.dimensions = dimensions
+    if (batchSize !== undefined) embedding.batchSize = batchSize
+    const credentials = text("token")
     const body = {
-      name: form.get("name") as string,
-      description: (form.get("description") as string | undefined)?.trim() || null,
-      repoUrl: form.get("repoUrl") as string,
-      provider: form.get("provider") as string | undefined,
-      defaultBranch: (form.get("defaultBranch") as string | undefined)?.trim() || undefined,
+      name: text("name"),
+      description: text("description") || null,
+      repoUrl: text("repoUrl"),
+      provider: text("provider") || undefined,
+      defaultBranch: text("defaultBranch") || undefined,
       credentials: credentials ? { token: credentials } : undefined,
-      embedding: Object.values(embedding).some((v) => v !== undefined) ? embedding : undefined,
+      embedding: Object.keys(embedding).length > 0 ? embedding : undefined,
     }
 
     setPending(true)
     setError(null)
-    const res = await fetch("/api/v1/projects", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    })
+    let res: Response
+    try {
+      res = await fetch("/api/v1/projects", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      })
+    } catch {
+      setError("Could not create project. Please try again.")
+      setPending(false)
+      submitInFlight.current = false
+      return
+    }
     if (!res.ok) {
       const json = await res.json().catch(() => null)
       setError((json as { error?: { message?: string } })?.error?.message ?? "Could not create project.")
       setPending(false)
+      submitInFlight.current = false
       return
     }
     const { project } = (await res.json()) as { project: { slug: string } }
-    await fetch(`/api/v1/projects/${project.slug}/reindex`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ type: "initial" }),
-    }).catch(() => {})
-    toast.success(`Project "${project.slug}" created — indexing started.`)
+    try {
+      const reindexRes = await fetch(`/api/v1/projects/${project.slug}/reindex`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ type: "initial" }),
+      })
+      if (!reindexRes.ok) {
+        const json = await reindexRes.json().catch(() => null)
+        const message = (json as { error?: { message?: string } })?.error?.message ?? "Request failed."
+        toast.error(`Project "${project.slug}" created, but indexing could not be started: ${message}`)
+      } else {
+        toast.success(`Project "${project.slug}" created — indexing started.`)
+      }
+    } catch {
+      toast.error(`Project "${project.slug}" created, but indexing could not be started.`)
+    }
     setOpen(false)
     setPending(false)
+    submitInFlight.current = false
     router.refresh()
   }
 
   return (
     <Dialog open={open} onOpenChange={(value) => {
+      // Closing mid-submit would let the in-flight completion close a later
+      // reopening of this dialog and discard what was typed into it.
+      if (!value && pending) return
       setOpen(value)
       if (value) reset()
     }}>
@@ -134,9 +181,9 @@ export function NewProjectDialog() {
           />
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="flex flex-col gap-1.5">
-              <Label>Provider</Label>
+              <Label htmlFor="provider">Provider</Label>
               <Select defaultValue="generic" name="provider">
-                <SelectTrigger className="w-full">
+                <SelectTrigger id="provider" className="w-full">
                   <SelectValue placeholder="Provider" />
                 </SelectTrigger>
                 <SelectContent>

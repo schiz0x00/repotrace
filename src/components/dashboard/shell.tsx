@@ -3,20 +3,18 @@
 import * as React from "react"
 import Link from "next/link"
 import { usePathname, useRouter } from "next/navigation"
+import { toast } from "sonner"
 import {
   Sidebar,
   SidebarContent,
-  SidebarFooter,
   SidebarGroup,
   SidebarGroupContent,
-  SidebarGroupLabel,
   SidebarHeader,
   SidebarInset,
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarProvider,
-  SidebarSeparator,
   SidebarTrigger,
 } from "@/components/ui/sidebar"
 import {
@@ -42,7 +40,6 @@ import {
   HeartPulseIcon,
   SettingsIcon,
   LogOutIcon,
-  KeyRoundIcon,
   BoxIcon,
   SearchCodeIcon,
   PlugZapIcon,
@@ -64,7 +61,13 @@ function isActive(pathname: string, href: string): boolean {
   return pathname === href || pathname.startsWith(`${href}/`)
 }
 
-export function DashboardShell({ children }: { children: React.ReactNode }) {
+export function DashboardShell({
+  children,
+  defaultSidebarOpen = true,
+}: {
+  children: React.ReactNode
+  defaultSidebarOpen?: boolean
+}) {
   const pathname = usePathname()
   const router = useRouter()
   const [paletteOpen, setPaletteOpen] = React.useState(false)
@@ -87,14 +90,20 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
 
   const signOut = async () => {
     try {
-      await authClient().signOut()
+      const { error } = await authClient().signOut()
+      if (error) throw error
     } catch {
+      // Stay put on failure: navigating to /login would bounce straight
+      // back here (the session is still valid) with no explanation.
+      toast.error("Could not sign out. Please try again.")
+      return
     }
-    window.location.href = "/login"
+    router.push("/login")
+    router.refresh()
   }
 
   return (
-    <SidebarProvider>
+    <SidebarProvider defaultOpen={defaultSidebarOpen}>
       <Sidebar collapsible="offcanvas">
         <SidebarHeader className="p-2!">
           <SidebarMenuButton
@@ -125,16 +134,6 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
             </SidebarGroupContent>
           </SidebarGroup>
         </SidebarContent>
-        <SidebarFooter>
-          <SidebarMenu className="gap-1">
-            <SidebarMenuItem>
-              <SidebarMenuButton onClick={() => router.push("/settings")} isActive={isActive(pathname, "/settings")}>
-                <KeyRoundIcon />
-                <span>Settings</span>
-              </SidebarMenuButton>
-            </SidebarMenuItem>
-          </SidebarMenu>
-        </SidebarFooter>
       </Sidebar>
       <SidebarInset className="gap-4">
         <header className="sticky top-0 z-30 flex h-12 items-center justify-between gap-2 border-b bg-background/80 px-4 supports-backdrop-filter:backdrop-blur-sm">

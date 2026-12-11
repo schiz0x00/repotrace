@@ -9,8 +9,9 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { Progress, ProgressValue } from "@/components/ui/progress"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { Alert, AlertDescription } from "@/components/ui/alert"
 import { jobTypeLabel } from "@/components/dashboard/jobs-table"
-import { postAction } from "@/components/dashboard/project-actions"
+import { getJson, postAction } from "@/components/dashboard/project-actions"
 import {
   ListTodoIcon,
   Loader2Icon,
@@ -20,33 +21,82 @@ import {
   Clock3Icon,
 } from "lucide-react"
 import type { JobDto } from "@/components/dashboard/types"
-import { formatRelative, shortId } from "@/components/dashboard/types"
+import { formatRelative, jobResultSummary, shortId } from "@/components/dashboard/types"
 
-async function getJobs(status: string): Promise<{ jobs: JobDto[] }> {
+function getJobs(status: string): Promise<{ jobs: JobDto[] }> {
   const params = new URLSearchParams({ limit: "100" })
   if (status) params.set("status", status)
-  const res = await fetch(`/api/v1/jobs?${params}`)
-  return res.json() as Promise<{ jobs: JobDto[] }>
+  return getJson<{ jobs: JobDto[] }>(`/api/v1/jobs?${params}`)
 }
 
 export default function JobsPage() {
   const [status, setStatus] = React.useState("")
   const [jobs, setJobs] = React.useState<JobDto[]>([])
   const [loading, setLoading] = React.useState(true)
+  const [error, setError] = React.useState<string | null>(null)
 
-  const load = React.useCallback(async () => {
-    try {
-      setJobs((await getJobs(status)).jobs)
-    } finally {
-      setLoading(false)
+  const fetchJobs = React.useCallback(() => getJobs(status), [status])
+  const inFlight = React.useRef(false)
+  // A reload requested while a fetch is running (e.g. right after
+  // cancel/retry, or a status-filter change) must not be dropped: it runs
+  // when the fetch settles, otherwise stale results show until the next tick.
+  const reloadQueued = React.useRef(false)
+
+  function load() {
+    if (inFlight.current) {
+      reloadQueued.current = true
+      return
     }
-  }, [status])
+    inFlight.current = true
+    fetchJobs()
+      .then((data) => {
+        setJobs(data.jobs)
+        setError(null)
+      })
+      .catch((err: Error) => setError(err.message))
+      .finally(() => {
+        inFlight.current = false
+        setLoading(false)
+        if (reloadQueued.current) {
+          reloadQueued.current = false
+          load()
+        }
+      })
+  }
 
   React.useEffect(() => {
-    void load()
-    const interval = setInterval(() => void load(), 5000)
-    return () => clearInterval(interval)
-  }, [load])
+    let cancelled = false
+    const tick = () => {
+      if (inFlight.current) {
+        reloadQueued.current = true
+        return
+      }
+      inFlight.current = true
+      fetchJobs()
+        .then((data) => {
+          if (cancelled) return
+          setJobs(data.jobs)
+          setError(null)
+        })
+        .catch((err: Error) => {
+          if (!cancelled) setError(err.message)
+        })
+        .finally(() => {
+          inFlight.current = false
+          if (!cancelled) setLoading(false)
+          if (!cancelled && reloadQueued.current) {
+            reloadQueued.current = false
+            tick()
+          }
+        })
+    }
+    tick()
+    const interval = setInterval(tick, 5000)
+    return () => {
+      cancelled = true
+      clearInterval(interval)
+    }
+  }, [fetchJobs])
 
   const cancel = async (job: JobDto) => {
     const result = await postAction(`/api/v1/jobs/${job.id}/cancel`)
@@ -92,16 +142,25 @@ export default function JobsPage() {
               auto-refresh
             </span>
           </div>
-          {loading ? (
+          {error && (
+            <div className="px-3! py-3!">
+              <Alert variant="destructive">
+                <AlertDescription>{error}</AlertDescription>
+              </Alert>
+            </div>
+          )}
+          {loading && jobs.length === 0 ? (
             <div className="flex items-center gap-2 py-8 text-muted-foreground">
               <Loader2Icon className="size-4 animate-spin" />
               <span className="text-sm">Loading jobs…</span>
             </div>
           ) : jobs.length === 0 ? (
-            <div className="flex flex-col items-center gap-2 py-10 text-muted-foreground">
-              <ListTodoIcon className="size-6" />
-              <p className="text-sm">No jobs{status ? ` with status "${status}"` : ""}.</p>
-            </div>
+            !error && (
+              <div className="flex flex-col items-center gap-2 py-10 text-muted-foreground">
+                <ListTodoIcon className="size-6" />
+                <p className="text-sm">No jobs{status ? ` with status "${status}"` : ""}.</p>
+              </div>
+            )
           ) : (
             <Table>
               <TableHeader>
@@ -129,7 +188,10 @@ export default function JobsPage() {
                         <span className="text-muted-foreground">—</span>
                       )}
                     </TableCell>
-                    <TableCell className="text-muted-foreground">{jobTypeLabel(job.type)}</TableCell>
+                    <TableCell className="text-muted-foreground">
+                      {jobTypeLabel(job.type)}
+                      {jobResultSummary(job) && <div className="text-xs">{jobResultSummary(job)}</div>}
+                    </TableCell>
                     <TableCell>
                       <Badge variant={job.status === "failed" ? "destructive" : job.status === "running" ? "default" : job.status === "queued" ? "secondary" : "outline"}>
                         {job.status}
@@ -157,12 +219,12 @@ export default function JobsPage() {
                     </TableCell>
                     <TableCell className="w-20 text-right">
                       {(job.status === "queued" || job.status === "running") && (
-                        <Button size="icon-sm" variant="ghost" onClick={() => void cancel(job)} title="Cancel">
+                        <Button size="icon-sm" variant="ghost" onClick={() => void cancel(job)} title="Cancel" aria-label="Cancel job">
                           <OctagonXIcon />
                         </Button>
                       )}
                       {(job.status === "failed" || job.status === "cancelled") && (
-                        <Button size="icon-sm" variant="ghost" onClick={() => void retry(job)} title="Retry">
+                        <Button size="icon-sm" variant="ghost" onClick={() => void retry(job)} title="Retry" aria-label="Retry job">
                           <RotateCcwIcon />
                         </Button>
                       )}

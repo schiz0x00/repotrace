@@ -2,37 +2,42 @@
 
 import { useEffect } from "react";
 import { useRouter, usePathname } from "next/navigation";
-import { authClient } from "@/components/dashboard/auth-client";
+import { authClient, safeNextPath } from "@/components/dashboard/auth-client";
 
 export function AuthRedirect({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const pathname = usePathname();
 
   useEffect(() => {
+    let cancelled = false;
     authClient()
       .getSession()
       .then(({ data }) => {
+        if (cancelled) return;
         if (data?.user) {
-          // Authed: redirect to dashboard only when on auth pages.
-          const authPages = ["/login", "/signup", "/forgot-password", "/reset-password"];
-          const isAuthPage = authPages.some(
-            (p) => pathname === p || pathname.startsWith(p + "/"),
-          );
+          const authPages = ["/login", "/signup"];
+          const isAuthPage =
+            pathname &&
+            authPages.some((p) => pathname === p || pathname.startsWith(p + "/"));
           if (isAuthPage) {
-            router.replace("/");
+            const next = safeNextPath(new URLSearchParams(window.location.search).get("next"));
+            router.replace(next);
           }
         } else {
-          // Not authed: redirect to auth on protected routes.
           const protectedPaths = ["/", "/projects", "/search", "/jobs", "/embeddings", "/health", "/install", "/settings"];
-          const isProtected = protectedPaths.some(
-            (p) => pathname === p || pathname.startsWith(p + "/"),
-          );
+          const isProtected =
+            pathname &&
+            protectedPaths.some((p) => pathname === p || pathname.startsWith(p + "/"));
           if (isProtected) {
-            router.replace(`/login?next=${encodeURIComponent(pathname)}`);
+            const next = safeNextPath(`${pathname}${window.location.search}`);
+            router.replace(`/login?next=${encodeURIComponent(next)}`);
           }
         }
       })
       .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [pathname, router]);
 
   return <>{children}</>;

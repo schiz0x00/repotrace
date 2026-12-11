@@ -24,14 +24,21 @@ export default function ForgotPasswordPage() {
 
   const onSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (pending) return
     setPending(true)
     setError(null)
-    const { error } = await authClient().requestPasswordReset({
-      email,
-      redirectTo: `${window.location.origin}/reset-password`,
-    })
-    if (error) {
-      setError(errorMessage(error))
+    try {
+      const { error } = await authClient().requestPasswordReset({
+        email,
+        redirectTo: `${window.location.origin}/reset-password`,
+      })
+      if (error) {
+        setError(errorMessage(error))
+        setPending(false)
+        return
+      }
+    } catch (err) {
+      setError(errorMessage(err))
       setPending(false)
       return
     }
@@ -40,7 +47,7 @@ export default function ForgotPasswordPage() {
   }
 
   return (
-    <form onSubmit={onSubmit} className="gap-1.5! flex-col!">
+    <form onSubmit={onSubmit} className="flex gap-1.5! flex-col!">
       <CardHeader>
         <CardTitle>Reset your password</CardTitle>
         <CardDescription>We&apos;ll email you a link to set a new password.</CardDescription>

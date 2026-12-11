@@ -39,17 +39,27 @@ export function CommandPalette({
 }) {
   const router = useRouter()
   const [projects, setProjects] = React.useState<ProjectBrief[] | null>(null)
+  const [failed, setFailed] = React.useState(false)
 
   React.useEffect(() => {
     if (!open) return
     let cancelled = false
     fetch("/api/v1/projects")
-      .then((res) => (res.ok ? res.json() : { projects: [] }) as Promise<{ projects: ProjectBrief[] }>)
+      .then((res) => {
+        if (!res.ok) throw new Error(`Request failed (${res.status})`)
+        return res.json() as Promise<{ projects: ProjectBrief[] }>
+      })
       .then((body) => {
-        if (!cancelled) setProjects(body.projects)
+        if (!cancelled) {
+          setProjects(body.projects)
+          setFailed(false)
+        }
       })
       .catch(() => {
-        if (!cancelled) setProjects([])
+        if (!cancelled) {
+          setProjects([])
+          setFailed(true)
+        }
       })
     return () => {
       cancelled = true
@@ -57,7 +67,10 @@ export function CommandPalette({
   }, [open])
 
   const handleOpenChange = (next: boolean) => {
-    if (next) setProjects(null)
+    if (next) {
+      setProjects(null)
+      setFailed(false)
+    }
     onOpenChange(next)
   }
 
@@ -85,6 +98,11 @@ export function CommandPalette({
               <CommandItem disabled>
                 <Loader2Icon className="size-4 animate-spin" />
                 Loading projects…
+              </CommandItem>
+            ) : failed ? (
+              <CommandItem disabled>
+                <FolderGit2Icon />
+                Could not load projects
               </CommandItem>
             ) : projects.length === 0 ? (
               <CommandItem disabled>

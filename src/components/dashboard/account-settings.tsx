@@ -26,6 +26,7 @@ import {
 } from "@/components/ui/select"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { authClient } from "@/components/dashboard/auth-client"
+import { getJson } from "@/components/dashboard/project-actions"
 import {
   UserRoundIcon,
   KeyRoundIcon,
@@ -34,16 +35,9 @@ import {
   Trash2Icon,
   Loader2Icon,
   CircleCheckIcon,
-  OctagonXIcon,
 } from "lucide-react"
 import type { ApiKeyDto, ProjectDto } from "@/components/dashboard/types"
 import { formatRelative } from "@/components/dashboard/types"
-
-async function getJson<T>(path: string): Promise<T> {
-  const res = await fetch(path)
-  if (!res.ok) throw new Error(`Request failed (${res.status})`)
-  return res.json() as Promise<T>
-}
 
 export function AccountSettings({ apiKeys, projects }: { apiKeys: ApiKeyDto[]; projects: ProjectDto[] }) {
   const [user, setUser] = React.useState<{ name?: string | null; email?: string | null; emailVerified?: boolean | null } | null>(null)
@@ -58,36 +52,61 @@ export function AccountSettings({ apiKeys, projects }: { apiKeys: ApiKeyDto[]; p
     void authClient().getSession().then(({ data }) => setUser(data?.user ?? null)).catch(() => {})
   }, [])
 
+  // Ref guard (not just `pending` state): two rapid clicks before React
+  // re-renders would otherwise both pass the state check and mint two keys,
+  // with the first one's plaintext lost.
+  const createInFlight = React.useRef(false)
   const createKey = async () => {
+    if (createInFlight.current) return
+    createInFlight.current = true
     setPending(true)
     setError(null)
-    const res = await fetch("/api/v1/api-keys", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name, projectId }),
-    })
-    if (!res.ok) {
-      const json = await res.json().catch(() => null)
-      setError((json as { error?: { message?: string } })?.error?.message ?? "Could not create API key.")
+    try {
+      const res = await fetch("/api/v1/api-keys", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name, projectId }),
+      })
+      if (!res.ok) {
+        const json = await res.json().catch(() => null)
+        setError((json as { error?: { message?: string } })?.error?.message ?? "Could not create API key.")
+        return
+      }
+      const { apiKey } = (await res.json()) as { apiKey: { name: string; key: string; prefix: string } }
+      setCreated(apiKey)
+      try {
+        setKeys((await getJson<{ apiKeys: ApiKeyDto[] }>("/api/v1/api-keys")).apiKeys)
+      } catch {
+        toast.error("Key created, but the list could not be refreshed.")
+      }
+      setName("")
+      setProjectId(null)
+    } catch {
+      setError("Could not create API key. Please try again.")
+    } finally {
+      createInFlight.current = false
       setPending(false)
-      return
     }
-    const { apiKey } = (await res.json()) as { apiKey: { name: string; key: string; prefix: string } }
-    setCreated(apiKey)
-    setKeys((await getJson<{ apiKeys: ApiKeyDto[] }>("/api/v1/api-keys")).apiKeys)
-    setName("")
-    setProjectId(null)
-    setPending(false)
   }
 
   const revoke = async (id: string) => {
-    const res = await fetch(`/api/v1/api-keys/${id}`, { method: "DELETE" })
-    if (!res.ok) {
+    try {
+      const res = await fetch(`/api/v1/api-keys/${id}`, { method: "DELETE" })
+      if (!res.ok) {
+        const json = await res.json().catch(() => null)
+        toast.error((json as { error?: { message?: string } })?.error?.message ?? "Could not revoke key.")
+        return
+      }
+    } catch {
       toast.error("Could not revoke key.")
       return
     }
     toast.success("API key revoked.")
-    setKeys((await getJson<{ apiKeys: ApiKeyDto[] }>("/api/v1/api-keys")).apiKeys)
+    try {
+      setKeys((await getJson<{ apiKeys: ApiKeyDto[] }>("/api/v1/api-keys")).apiKeys)
+    } catch {
+      toast.error("Key revoked, but the list could not be refreshed.")
+    }
   }
 
   return (
@@ -109,9 +128,14 @@ export function AccountSettings({ apiKeys, projects }: { apiKeys: ApiKeyDto[]; p
             <div className="text-sm font-medium">{user?.name ?? "—"}</div>
             <div className="text-sm text-muted-foreground">{user?.email ?? "—"}</div>
           </div>
-          <Badge variant={user?.emailVerified === false ? "outline" : "secondary"} className="ml-auto">
-            {user?.emailVerified === false ? "unverified" : "verified"}
-          </Badge>
+          {/* No email-verification flow is configured, so emailVerified is
+              false for every account — showing "unverified" would present a
+              permanent, unactionable warning. Only badge a verified email. */}
+          {user?.emailVerified === true && (
+            <Badge variant="secondary" className="ml-auto">
+              verified
+            </Badge>
+          )}
         </CardContent>
       </Card>
 
@@ -152,7 +176,7 @@ export function AccountSettings({ apiKeys, projects }: { apiKeys: ApiKeyDto[]; p
                     </TableCell>
                     <TableCell className="w-20 text-right">
                       {!key.revokedAt && (
-                        <Button size="icon-sm" variant="ghost" onClick={() => void revoke(key.id)} title="Revoke">
+                        <Button size="icon-sm" variant="ghost" onClick={() => void revoke(key.id)} title="Revoke" aria-label="Revoke API key">
                           <Trash2Icon />
                         </Button>
                       )}
@@ -188,8 +212,9 @@ export function AccountSettings({ apiKeys, projects }: { apiKeys: ApiKeyDto[]; p
                 <Button
                   size="icon-sm"
                   variant="ghost"
-                  onClick={() => void navigator.clipboard.writeText(created.key).then(() => toast.success("Key copied."))}
+                  onClick={() => void navigator.clipboard.writeText(created.key).then(() => toast.success("Key copied.")).catch(() => toast.error("Could not copy."))}
                   title="Copy key"
+                  aria-label="Copy API key"
                 >
                   <CopyIcon />
                 </Button>

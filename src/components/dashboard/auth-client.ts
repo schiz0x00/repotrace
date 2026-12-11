@@ -11,13 +11,16 @@ export function authClient() {
 
 export function errorMessage(error: unknown): string {
   if (!error) return "Something went wrong. Please try again."
-  const e = error as { message?: string; error?: unknown }
+  const e = error as { message?: string; error?: unknown; body?: unknown }
   if (typeof e.message === "string" && e.message) return e.message
-  const body = e.error
-  if (body && typeof body === "object") {
-    const b = body as { message?: string; error?: { message?: string } }
+  const from = (value: unknown): string | undefined => {
+    if (!value || typeof value !== "object") return undefined
+    const b = value as { message?: string; error?: { message?: string } }
     if (typeof b.message === "string" && b.message) return b.message
     if (b.error?.message) return b.error.message
+    return undefined
   }
-  return "Something went wrong. Please try again."
+  return from(e.error) ?? from(e.body) ?? "Something went wrong. Please try again."
 }
+
+export { safeNextPath } from "./safe-next-path"

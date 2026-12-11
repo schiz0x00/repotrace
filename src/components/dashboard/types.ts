@@ -6,6 +6,16 @@ export interface RepositoryInfo {
   hasCredentials: boolean
 }
 
+export interface ProjectEmbedding {
+  provider: string | null
+  apiUrl: string | null
+  model: string | null
+  dimensions: number | null
+  batchSize: number | null
+  version: number | null
+  hasApiKey: boolean
+}
+
 export interface ProjectDto {
   id: string
   name: string
@@ -17,15 +27,25 @@ export interface ProjectDto {
   status: string
   createdAt: string
   updatedAt: string
-  embedding: {
-    provider: string | null
-    model: string | null
-    dimensions: number | null
-    batchSize: number | null
-    version: number | null
-  }
+  embedding: ProjectEmbedding
   repository: RepositoryInfo | null
   stats?: { projectId: string; files: number; symbols: number; chunks: number; activeJobs: number }
+}
+
+/** Result recorded on a completed index job (`job.metadata.result`). */
+export interface JobIndexResult {
+  filesProcessed?: number
+  filesSkipped?: number
+  filesFailed?: number
+  filesDeleted?: number
+  chunksProcessed?: number
+  embeddingsGenerated?: number
+  vectorsWritten?: number
+  failedFiles?: FailedFileSample[]
+}
+
+export interface JobMetadata {
+  result?: JobIndexResult
 }
 
 export interface JobDto {
@@ -36,12 +56,29 @@ export interface JobDto {
   progress: number
   stage: string | null
   error: string | null
+  metadata: JobMetadata | null
   attempts: number
   startedAt: string | null
   completedAt: string | null
   createdAt: string
   updatedAt: string
   project: { slug: string; name: string } | null
+}
+
+/** One-line summary of an index job's result, or null when it has none. */
+export function jobResultSummary(job: Pick<JobDto, "metadata">): string | null {
+  const result = job.metadata?.result
+  if (!result) return null
+  const parts: string[] = []
+  if (result.filesProcessed) parts.push(`${formatNumber(result.filesProcessed)} files`)
+  if (result.filesSkipped) parts.push(`${formatNumber(result.filesSkipped)} skipped`)
+  if (result.filesDeleted) parts.push(`${formatNumber(result.filesDeleted)} deleted`)
+  if (result.chunksProcessed) parts.push(`${formatNumber(result.chunksProcessed)} chunks`)
+  if (result.vectorsWritten) parts.push(`${formatNumber(result.vectorsWritten)} vectors`)
+  else if (result.embeddingsGenerated) parts.push(`${formatNumber(result.embeddingsGenerated)} embeddings`)
+  const failed = result.filesFailed ?? result.failedFiles?.length ?? 0
+  if (failed > 0) parts.push(`${formatNumber(failed)} failed`)
+  return parts.length > 0 ? parts.join(" · ") : null
 }
 
 export interface MetricSummary {
@@ -56,7 +93,13 @@ export interface MetricSummary {
 export interface MetricsResponse {
   metrics: Record<string, MetricSummary>
   jobs: Record<string, number>
+  queue: { queued: number; running: number }
   windowHours: number
+}
+
+export interface FailedFileSample {
+  path: string
+  error: string
 }
 
 export interface ProjectStats {
@@ -65,6 +108,7 @@ export interface ProjectStats {
   chunks: number
   commits: number
   failedFiles: number
+  failedFileSamples: FailedFileSample[]
   activeJobs: number
   failedJobs: number
   languages: { language: string; count: number }[]
@@ -76,7 +120,8 @@ export interface IndexStatus {
   files: number
   symbols: number
   chunks: number
-  vectors: number
+  /** Vector count for the effective embedding version; null when Qdrant is unreachable. */
+  vectors: number | null
   failedFiles: number
   embeddingModel: string | null
   embeddingDimensions: number | null
@@ -91,7 +136,7 @@ export interface IndexStatus {
 export interface FileDto {
   id: string
   path: string
-  language: string | null
+  language: string
   size: number
   status: string
   error: string | null
@@ -102,6 +147,7 @@ export interface FileDto {
 
 export interface SymbolDto {
   id: string
+  fileId: string
   name: string
   qualifiedName: string
   kind: string
@@ -110,7 +156,13 @@ export interface SymbolDto {
   startLine: number
   endLine: number
   parentName: string | null
+  calls: string[]
+  imports: string[]
+  extends: string[]
+  implements: string[]
 }
+
+export type SearchMode = "hybrid" | "lexical" | "semantic" | "symbol"
 
 export interface SearchResultItem {
   chunkId: string | null
@@ -129,11 +181,13 @@ export interface SearchResultItem {
 }
 
 export interface SearchResponse {
-  mode: string
+  mode: SearchMode
   query: string
   project: { id: string; slug: string; name: string }
   items: SearchResultItem[]
   sources: { vector: number; lexical: number; symbol: number }
+  /** Non-fatal retrieval problems (e.g. semantic search unavailable). */
+  warnings: string[]
   tookMs: number
 }
 
@@ -145,7 +199,7 @@ export interface HealthResponse {
     queue: { healthy: boolean; depth: number; error?: string }
     embedding: { healthy: boolean; configured: boolean; httpStatus?: number; error?: string }
     repositorySync: { healthy: boolean; repositories: number; failures: number }
-    workers: { activeJobs: number; recentCompleted: number; configuredConcurrency?: number }
+    workers: { alive: boolean; lastHeartbeatAt: string | null; activeJobs: number; recentCompleted: number; configuredConcurrency: number }
   }
   version: string
   tookMs: number
@@ -159,18 +213,20 @@ export interface ApiKeyDto {
   project: { slug: string; name: string } | null
   lastUsedAt: string | null
   revokedAt: string | null
-  createdAt: string | null
+  createdAt: string
 }
 
 export interface WebhookInfo {
   url: string
   secret: string
+  secretSource: "environment" | "project"
   events: string[]
   contentType: string
 }
 
 export function formatNumber(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
+  // 999_950..999_999 would round to "1000.0k"; promote to M instead.
+  if (n >= 999_950) return `${(n / 1_000_000).toFixed(1)}M`
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`
   return String(n)
 }
@@ -184,7 +240,10 @@ export function formatBytes(bytes: number): string {
     v /= 1024
     i++
   } while (v >= 1024 && i < units.length - 1)
-  return `${v.toFixed(1)} ${units[i]}`
+  const formatted = v.toFixed(1)
+  // Same rounding promotion as formatNumber: "1024.0 KB" → "1.0 MB".
+  if (formatted === "1024.0" && i < units.length - 1) return `${(v / 1024).toFixed(1)} ${units[i + 1]}`
+  return `${formatted} ${units[i]}`
 }
 
 export function formatRelative(value: string | Date | null | undefined): string {
@@ -201,12 +260,6 @@ export function formatRelative(value: string | Date | null | undefined): string 
   const days = Math.floor(hours / 24)
   if (days < 30) return `${days}d ${suffix}`
   return date.toLocaleDateString()
-}
-
-export function formatDate(value: string | Date | null | undefined): string {
-  if (!value) return "—"
-  const date = value instanceof Date ? value : new Date(value)
-  return date.toLocaleString()
 }
 
 export function shortId(id: string, length = 8): string {

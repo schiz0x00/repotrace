@@ -64,9 +64,7 @@ export default async function OverviewPage() {
   const files = projects.reduce((sum, p) => sum + (p.stats?.files ?? 0), 0)
   const symbols = projects.reduce((sum, p) => sum + (p.stats?.symbols ?? 0), 0)
   const chunks = projects.reduce((sum, p) => sum + (p.stats?.chunks ?? 0), 0)
-  const activeJobs = projects.reduce((sum, p) => sum + (p.stats?.activeJobs ?? 0), 0)
   const failed = metrics.jobs.failed ?? 0
-  const failedJobsHint = failed > 0 ? `${failed} failed` : undefined
 
   return (
     <div className="flex flex-col gap-6">
@@ -84,13 +82,13 @@ export default async function OverviewPage() {
         <StatCard icon={<BoxesIcon />} label="Chunks" value={formatNumber(chunks)} />
       </div>
       <div className="grid gap-4 sm:grid-cols-3">
-        <StatCard icon={<ListTodoIcon />} label="Jobs queued" value={String(metrics.jobs.queued ?? 0)} />
-        <StatCard icon={<Clock3Icon />} label="Jobs running" value={String(activeJobs)} hint="across projects" />
+        <StatCard icon={<ListTodoIcon />} label="Jobs queued" value={String(metrics.queue.queued)} hint="waiting now" />
+        <StatCard icon={<Clock3Icon />} label="Jobs running" value={String(metrics.queue.running)} hint="running now" />
         <StatCard
           icon={<OctagonXIcon />}
-          label="Jobs failed"
+          label={`Jobs failed (last ${metrics.windowHours}h)`}
           value={String(failed)}
-          hint={failedJobsHint}
+          hint={`created in the last ${metrics.windowHours} hours`}
           tone={failed > 0 ? "warning" : "default"}
         />
       </div>

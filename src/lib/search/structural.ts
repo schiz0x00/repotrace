@@ -1,4 +1,6 @@
+import type { Prisma } from "@/generated/prisma/client";
 import { prisma } from "@/lib/prisma";
+import { escapeLike } from "@/lib/search/lexical";
 
 /**
  * Structural search over the symbol index: definitions, references
@@ -9,6 +11,7 @@ import { prisma } from "@/lib/prisma";
 
 export interface SymbolHit {
   id: string;
+  fileId: string;
   name: string;
   qualifiedName: string;
   kind: string;
@@ -20,6 +23,7 @@ export interface SymbolHit {
   calls: string[];
   imports: string[];
   extends: string[];
+  implements: string[];
 }
 
 export interface SymbolSearchOptions {
@@ -29,170 +33,16 @@ export interface SymbolSearchOptions {
   path?: string;
 }
 
-export async function findSymbol(
-  projectId: string,
-  nameOrQualified: string,
-): Promise<SymbolHit | null> {
-  const symbol = await prisma().symbol.findFirst({
-    where: {
-      projectId,
-      OR: [{ qualifiedName: nameOrQualified }, { name: nameOrQualified }],
-    },
-    include: { file: { select: { path: true } } },
-  });
-  if (!symbol) return null;
-  return toSymbolHit(symbol);
+interface SymbolMetadata {
+  calls?: string[];
+  imports?: string[];
+  extends?: string[];
+  implements?: string[];
 }
 
-/** Prefix search over symbol names (used by command palette + find_symbol). */
-export async function searchSymbols(
-  projectId: string,
-  query: string,
-  opts: SymbolSearchOptions,
-): Promise<SymbolHit[]> {
-  const q = query.trim();
-  const db = prisma();
-  const symbols = await db.symbol.findMany({
-    where: {
-      projectId,
-      ...(opts.kind ? { kind: opts.kind } : {}),
-      ...(opts.language ? { language: opts.language } : {}),
-      ...(opts.path ? { file: { path: { contains: opts.path } } } : {}),
-      OR: q
-        ? [
-            { qualifiedName: { startsWith: q } },
-            { name: { startsWith: q } },
-            { qualifiedName: { contains: q } },
-          ]
-        : undefined,
-    },
-    include: { file: { select: { path: true } } },
-    orderBy: [{ name: "asc" }],
-    take: opts.limit,
-  });
-  return symbols.map(toSymbolHit);
-}
-
-/** Symbols that call, extend, implement, or otherwise reference a name. */
-export async function findReferences(
-  projectId: string,
-  target: string,
-  limit = 50,
-): Promise<SymbolHit[]> {
-  const simpleName = target.split(".").pop() ?? target;
-  // ponytail: fetch-cap 500 symbols/project then score in JS; if projects grow
-  // past ~10k symbols, move segment matching into a raw jsonb query.
-  const symbols = await prisma().symbol.findMany({
-    where: { projectId },
-    include: { file: { select: { path: true } } },
-    take: 500,
-  });
-  // A call/import entry `a.b.c` references both `a` and `a.b` and `a.b.c`.
-  // Match exact, simple-name, or any prefix segment of the recorded name.
-  const scored = symbols
-    .map((s) => {
-      const meta = (s.metadata ?? {}) as { calls?: string[]; imports?: string[]; extends?: string[] };
-      let score = 0;
-      for (const key of ["calls", "imports", "extends"] as const) {
-        for (const e of meta[key] ?? []) {
-          const segs = e.split(".");
-          if (e === target || segs[segs.length - 1] === simpleName) score += 2;
-          else if (segs.includes(simpleName)) score += 1;
-        }
-      }
-      return { s, score };
-    })
-    .filter((x) => x.score > 0)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, limit);
-  return scored.map(({ s }) => toSymbolHit(s));
-}
-
-/** What a symbol calls/imports/extends — its dependency list. */
-export async function findDependencies(
-  projectId: string,
-  nameOrQualified: string,
-): Promise<{ calls: string[]; imports: string[]; extends: string[] } | null> {
-  const symbol = await findSymbol(projectId, nameOrQualified);
-  if (!symbol) return null;
-  return { calls: symbol.calls, imports: symbol.imports, extends: symbol.extends };
-}
-
-/** Files that look like tests and mention the target symbol. */
-export async function findTests(
-  projectId: string,
-  target?: string,
-  limit = 25,
-): Promise<SymbolHit[]> {
-  const db = prisma();
-  const testFiles = await db.file.findMany({
-    where: {
-      projectId,
-      OR: [
-        { path: { contains: ".test." } },
-        { path: { contains: ".spec." } },
-        { path: { contains: "_test." } },
-        { path: { contains: "__tests__" } },
-        { path: { contains: "/tests/" } },
-        { path: { contains: "/test/" } },
-        { path: { startsWith: "test_" } },
-      ],
-      ...(target ? { content: undefined } : {}),
-    },
-    select: { id: true, path: true, language: true },
-    take: target ? 500 : limit,
-  });
-  const files = target
-    ? testFiles.filter((f) => f.path.toLowerCase().includes(target.toLowerCase()))
-    : testFiles;
-
-  if (!target) {
-    return files.slice(0, limit).map((f) => ({
-      id: f.id,
-      name: f.path.split("/").pop() ?? f.path,
-      qualifiedName: f.path,
-      kind: "test",
-      language: f.language,
-      path: f.path,
-      startLine: 1,
-      endLine: 1,
-      parentName: null,
-      calls: [],
-      imports: [],
-      extends: [],
-    }));
-  }
-
-  // Rank test files by how often they mention the target, then return the
-  // symbols they contain as hits.
-  const hits: SymbolHit[] = [];
-  for (const f of files) {
-    const mentions = await db.chunk.count({
-      where: { fileId: f.id, content: { contains: target } },
-    });
-    if (mentions > 0) {
-      hits.push({
-        id: f.id,
-        name: f.path.split("/").pop() ?? f.path,
-        qualifiedName: f.path,
-        kind: "test",
-        language: f.language,
-        path: f.path,
-        startLine: 1,
-        endLine: 1,
-        parentName: null,
-        calls: [],
-        imports: [],
-        extends: [],
-      });
-    }
-    if (hits.length >= limit) break;
-  }
-  return hits;
-}
-
-function toSymbolHit(symbol: {
+type SymbolWithFile = {
   id: string;
+  fileId: string;
   name: string;
   qualifiedName: string;
   kind: string;
@@ -202,10 +52,13 @@ function toSymbolHit(symbol: {
   parentName: string | null;
   metadata: unknown;
   file: { path: string };
-}): SymbolHit {
-  const meta = (symbol.metadata ?? {}) as { calls?: string[]; imports?: string[]; extends?: string[] };
+};
+
+function toSymbolHit(symbol: SymbolWithFile): SymbolHit {
+  const meta = (symbol.metadata ?? {}) as SymbolMetadata;
   return {
     id: symbol.id,
+    fileId: symbol.fileId,
     name: symbol.name,
     qualifiedName: symbol.qualifiedName,
     kind: symbol.kind,
@@ -217,5 +70,227 @@ function toSymbolHit(symbol: {
     calls: meta.calls ?? [],
     imports: meta.imports ?? [],
     extends: meta.extends ?? [],
+    implements: meta.implements ?? [],
   };
+}
+
+/**
+ * Finds a symbol by qualified name first, then by bare name. The two-step
+ * lookup keeps the result deterministic when several symbols share a name:
+ * an exact qualifiedName match always wins over a bare-name match.
+ */
+export async function findSymbol(
+  projectId: string,
+  nameOrQualified: string,
+): Promise<SymbolHit | null> {
+  const db = prisma();
+  const include = { file: { select: { path: true } } } as const;
+  const byQualified = await db.symbol.findFirst({
+    where: { projectId, qualifiedName: nameOrQualified },
+    include,
+    // Duplicate qualified names (overloads, redeclarations) resolve to the
+    // earliest declaration, deterministically.
+    orderBy: [{ qualifiedName: "asc" }, { startLine: "asc" }, { id: "asc" }],
+  });
+  if (byQualified) return toSymbolHit(byQualified);
+  const byName = await db.symbol.findFirst({
+    where: { projectId, name: nameOrQualified },
+    include,
+    orderBy: [{ qualifiedName: "asc" }, { startLine: "asc" }, { id: "asc" }],
+  });
+  return byName ? toSymbolHit(byName) : null;
+}
+
+/** Prefix search over symbol names (used by command palette + find_symbol). */
+export async function searchSymbols(
+  projectId: string,
+  query: string,
+  opts: SymbolSearchOptions,
+): Promise<SymbolHit[]> {
+  const q = query.trim();
+  // Prisma `contains`/`startsWith` build LIKE patterns from the raw value
+  // without escaping (verified against PostgreSQL): escape `%`, `_` and `\`
+  // so the caller's text matches literally instead of acting as wildcards.
+  const pattern = escapeLike(q);
+  const where: Prisma.SymbolWhereInput = {
+    projectId,
+    ...(opts.kind ? { kind: opts.kind } : {}),
+    ...(opts.language ? { language: opts.language } : {}),
+    ...(opts.path ? { file: { path: { contains: escapeLike(opts.path), mode: "insensitive" } } } : {}),
+    ...(q
+      ? {
+          OR: [
+            { qualifiedName: { startsWith: pattern, mode: "insensitive" } },
+            { name: { startsWith: pattern, mode: "insensitive" } },
+            { qualifiedName: { contains: pattern, mode: "insensitive" } },
+          ],
+        }
+      : {}),
+  };
+  const symbols = await prisma().symbol.findMany({
+    where,
+    include: { file: { select: { path: true } } },
+    orderBy: [{ name: "asc" }, { qualifiedName: "asc" }, { id: "asc" }],
+    take: opts.limit,
+  });
+  return symbols.map(toSymbolHit);
+}
+
+interface ReferenceRow {
+  id: string;
+  fileId: string;
+  name: string;
+  qualifiedName: string;
+  kind: string;
+  language: string;
+  startLine: number;
+  endLine: number;
+  parentName: string | null;
+  metadata: unknown;
+  path: string;
+}
+
+/**
+ * Symbols that call, extend, implement, or otherwise reference a name.
+ *
+ * Matching runs in SQL over `symbol.metadata` (jsonb) so every symbol in the
+ * project is considered, not an arbitrary fetch cap. An entry such as
+ * `a.b.c` references `a`, `a.b` and `a.b.c`: it scores 2 when it equals the
+ * target or its last segment equals the target's simple name, and 1 when
+ * the simple name appears as an inner dot-separated segment.
+ */
+export async function findReferences(
+  projectId: string,
+  target: string,
+  limit = 50,
+): Promise<SymbolHit[]> {
+  const simpleName = target.split(".").pop() ?? target;
+  const rows = await prisma().$queryRaw<ReferenceRow[]>`
+    WITH entries AS (
+      SELECT s.id AS symbol_id, e.entry AS entry
+      FROM "symbol" s
+      CROSS JOIN LATERAL (
+        SELECT jsonb_array_elements_text(
+          CASE WHEN jsonb_typeof(s.metadata -> 'calls') = 'array' THEN s.metadata -> 'calls' ELSE '[]'::jsonb END
+        ) AS entry
+        UNION ALL
+        SELECT jsonb_array_elements_text(
+          CASE WHEN jsonb_typeof(s.metadata -> 'imports') = 'array' THEN s.metadata -> 'imports' ELSE '[]'::jsonb END
+        )
+        UNION ALL
+        SELECT jsonb_array_elements_text(
+          CASE WHEN jsonb_typeof(s.metadata -> 'extends') = 'array' THEN s.metadata -> 'extends' ELSE '[]'::jsonb END
+        )
+        UNION ALL
+        SELECT jsonb_array_elements_text(
+          CASE WHEN jsonb_typeof(s.metadata -> 'implements') = 'array' THEN s.metadata -> 'implements' ELSE '[]'::jsonb END
+        )
+      ) e
+      WHERE s."projectId" = ${projectId}
+    ),
+    scored AS (
+      SELECT
+        symbol_id,
+        SUM(
+          CASE
+            WHEN entry = ${target} OR substring(entry from '[^.]*$') = ${simpleName} THEN 2
+            WHEN ${simpleName} = ANY (string_to_array(entry, '.')) THEN 1
+            ELSE 0
+          END
+        )::int AS score
+      FROM entries
+      GROUP BY symbol_id
+    )
+    SELECT
+      s.id AS id,
+      s."fileId" AS "fileId",
+      s.name AS name,
+      s."qualifiedName" AS "qualifiedName",
+      s.kind AS kind,
+      s.language AS language,
+      s."startLine" AS "startLine",
+      s."endLine" AS "endLine",
+      s."parentName" AS "parentName",
+      s.metadata AS metadata,
+      f.path AS path
+    FROM scored
+    JOIN "symbol" s ON s.id = scored.symbol_id
+    JOIN "file" f ON f.id = s."fileId"
+    WHERE scored.score > 0
+    ORDER BY scored.score DESC, s."qualifiedName" ASC, s.id ASC
+    LIMIT ${limit}`;
+  return rows.map((row) => toSymbolHit({ ...row, file: { path: row.path } }));
+}
+
+/** What a symbol calls/imports/extends/implements — its dependency list. */
+export async function findDependencies(
+  projectId: string,
+  nameOrQualified: string,
+): Promise<{ calls: string[]; imports: string[]; extends: string[]; implements: string[] } | null> {
+  const symbol = await findSymbol(projectId, nameOrQualified);
+  if (!symbol) return null;
+  return {
+    calls: symbol.calls,
+    imports: symbol.imports,
+    extends: symbol.extends,
+    implements: symbol.implements,
+  };
+}
+
+interface TestFileRow {
+  id: string;
+  path: string;
+  language: string;
+}
+
+/**
+ * Test files for a target: files with `test` chunks whose content mentions
+ * the target, ranked by the number of matching chunks (then path). Without
+ * a target, lists every file that has at least one `test` chunk, by path.
+ * Hits are files, returned in the SymbolHit shape with kind `test`.
+ */
+export async function findTests(
+  projectId: string,
+  target?: string,
+  limit = 25,
+): Promise<SymbolHit[]> {
+  const db = prisma();
+  const rows = target
+    ? await db.$queryRaw<TestFileRow[]>`
+        SELECT f.id AS id, f.path AS path, f.language AS language
+        FROM "file" f
+        JOIN "chunk" c
+          ON c."fileId" = f.id
+          AND c."chunkType"::text = 'test'
+          AND c.content LIKE '%' || ${escapeLike(target)} || '%' ESCAPE '\\'
+        WHERE f."projectId" = ${projectId}
+        GROUP BY f.id, f.path, f.language
+        ORDER BY COUNT(c.id) DESC, f.path ASC
+        LIMIT ${limit}`
+    : await db.$queryRaw<TestFileRow[]>`
+        SELECT f.id AS id, f.path AS path, f.language AS language
+        FROM "file" f
+        WHERE f."projectId" = ${projectId}
+          AND EXISTS (
+            SELECT 1 FROM "chunk" c
+            WHERE c."fileId" = f.id AND c."chunkType"::text = 'test'
+          )
+        ORDER BY f.path ASC
+        LIMIT ${limit}`;
+  return rows.map((f) => ({
+    id: f.id,
+    fileId: f.id,
+    name: f.path.split("/").pop() ?? f.path,
+    qualifiedName: f.path,
+    kind: "test",
+    language: f.language,
+    path: f.path,
+    startLine: 1,
+    endLine: 1,
+    parentName: null,
+    calls: [],
+    imports: [],
+    extends: [],
+    implements: [],
+  }));
 }

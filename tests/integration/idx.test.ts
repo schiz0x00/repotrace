@@ -195,4 +195,25 @@ describe.runIf(run)("indexing pipeline", () => {
     expect(file!.lastIndexedCommit).toBe(sourceHead);
     expect(file!.hash).not.toBe("");
   });
+
+  it("concurrent embedding-model updates advance the embedding version separately", async () => {
+    const { updateProject } = await import("@/lib/projects/service");
+    const { prisma } = await import("@/lib/prisma");
+    const project = await createProjectRow(`test-${randomSuffix()}`, "https://github.com/example/version-race");
+    try {
+      // Both updates read the same starting version (null -> env default 1).
+      // Serialized correctly, one writes version 2 and the other must then
+      // observe version 2 and write 3; unsynchronized, both would write 2
+      // and mix two models' vectors under a single version.
+      const [a, b] = await Promise.all([
+        updateProject(project.id, { embedding: { model: "model-a" } }),
+        updateProject(project.id, { embedding: { model: "model-b" } }),
+      ]);
+      expect(new Set([a.embeddingVersion, b.embeddingVersion])).toEqual(new Set([2, 3]));
+      const after = await prisma().project.findUniqueOrThrow({ where: { id: project.id } });
+      expect(after.embeddingVersion).toBe(3);
+    } finally {
+      await cleanupProject(project.id);
+    }
+  });
 });

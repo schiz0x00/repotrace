@@ -222,67 +222,77 @@ export async function updateProject(projectId: string, input: ProjectUpdate) {
   }
   const url = input.repoUrl !== undefined ? normalizeRepoUrl(input.repoUrl) : undefined;
 
-  const data: Prisma.ProjectUpdateInput = {};
-  if (input.name !== undefined) data.name = input.name.trim();
-  if (input.description !== undefined) data.description = input.description;
-  if (input.defaultBranch !== undefined) data.defaultBranch = input.defaultBranch;
-  if (url !== undefined) {
-    data.repoUrl = url;
-    data.provider = guessProvider(url);
-  }
-  const embedding = input.embedding;
-  if (embedding) {
-    if (embedding.provider !== undefined) data.embeddingProvider = embedding.provider;
-    if (embedding.apiUrl !== undefined) data.embeddingApiUrl = embedding.apiUrl;
-    if (embedding.apiKey !== undefined) {
-      data.embeddingApiKeyEnc = embedding.apiKey ? encryptRepoCredentials({ token: embedding.apiKey }) : null;
+  // Serialize updates per project. The embedding-version decision below is
+  // a read-check-write against the current row: two concurrent model
+  // changes would otherwise both read the same version and both write
+  // version+1, mixing vectors from different models under one version.
+  // The advisory lock is transaction-scoped (the pattern enqueueJob and
+  // the worker's claimJob use), so it is held until the update commits.
+  return await db.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"project-embedding:" + projectId}))`;
+
+    const data: Prisma.ProjectUpdateInput = {};
+    if (input.name !== undefined) data.name = input.name.trim();
+    if (input.description !== undefined) data.description = input.description;
+    if (input.defaultBranch !== undefined) data.defaultBranch = input.defaultBranch;
+    if (url !== undefined) {
+      data.repoUrl = url;
+      data.provider = guessProvider(url);
     }
-    if (embedding.model !== undefined) data.embeddingModel = embedding.model;
-    if (embedding.dimensions !== undefined) data.embeddingDimensions = embedding.dimensions;
-    if (embedding.batchSize !== undefined) data.embeddingBatchSize = embedding.batchSize;
+    const embedding = input.embedding;
+    if (embedding) {
+      if (embedding.provider !== undefined) data.embeddingProvider = embedding.provider;
+      if (embedding.apiUrl !== undefined) data.embeddingApiUrl = embedding.apiUrl;
+      if (embedding.apiKey !== undefined) {
+        data.embeddingApiKeyEnc = embedding.apiKey ? encryptRepoCredentials({ token: embedding.apiKey }) : null;
+      }
+      if (embedding.model !== undefined) data.embeddingModel = embedding.model;
+      if (embedding.dimensions !== undefined) data.embeddingDimensions = embedding.dimensions;
+      if (embedding.batchSize !== undefined) data.embeddingBatchSize = embedding.batchSize;
 
-    // Vectors from different models are not comparable. A model or dimension
-    // change starts a new embedding version: search ignores the old vectors
-    // and a `reembed` job replaces them.
-    const current = await db.project.findUnique({
-      where: { id: projectId },
-      select: { embeddingModel: true, embeddingDimensions: true, embeddingVersion: true },
-    });
-    if (!current) throw notFound("project_not_found", "Project not found");
-    const modelChanged = embedding.model !== undefined && embedding.model !== current.embeddingModel;
-    const dimensionsChanged =
-      embedding.dimensions !== undefined && embedding.dimensions !== current.embeddingDimensions;
-    if (modelChanged || dimensionsChanged) {
-      data.embeddingVersion = (current.embeddingVersion ?? env().EMBEDDING_VERSION) + 1;
+      // Vectors from different models are not comparable. A model or dimension
+      // change starts a new embedding version: search ignores the old vectors
+      // and a `reembed` job replaces them.
+      const current = await tx.project.findUnique({
+        where: { id: projectId },
+        select: { embeddingModel: true, embeddingDimensions: true, embeddingVersion: true },
+      });
+      if (!current) throw notFound("project_not_found", "Project not found");
+      const modelChanged = embedding.model !== undefined && embedding.model !== current.embeddingModel;
+      const dimensionsChanged =
+        embedding.dimensions !== undefined && embedding.dimensions !== current.embeddingDimensions;
+      if (modelChanged || dimensionsChanged) {
+        data.embeddingVersion = (current.embeddingVersion ?? env().EMBEDDING_VERSION) + 1;
+      }
     }
-  }
 
-  // The repository row mirrors branch / url / credentials.
-  const repo: Prisma.RepositoryUpdateInput = {};
-  if (input.defaultBranch !== undefined) repo.branch = input.defaultBranch;
-  if (url !== undefined) {
-    repo.url = url;
-    repo.provider = guessProvider(url);
-    // A different repository shares no history with the indexed commit.
-    repo.lastKnownCommit = null;
-  }
-  if (input.credentials !== undefined) {
-    repo.credentialsEncrypted = input.credentials
-      ? encryptRepoCredentials({ token: input.credentials.token, username: input.credentials.username })
-      : null;
-  }
-  if (Object.keys(repo).length > 0) data.repository = { update: repo };
+    // The repository row mirrors branch / url / credentials.
+    const repo: Prisma.RepositoryUpdateInput = {};
+    if (input.defaultBranch !== undefined) repo.branch = input.defaultBranch;
+    if (url !== undefined) {
+      repo.url = url;
+      repo.provider = guessProvider(url);
+      // A different repository shares no history with the indexed commit.
+      repo.lastKnownCommit = null;
+    }
+    if (input.credentials !== undefined) {
+      repo.credentialsEncrypted = input.credentials
+        ? encryptRepoCredentials({ token: input.credentials.token, username: input.credentials.username })
+        : null;
+    }
+    if (Object.keys(repo).length > 0) data.repository = { update: repo };
 
-  try {
-    return await db.project.update({
-      where: { id: projectId },
-      data,
-      include: { repository: true },
-    });
-  } catch (err) {
-    if ((err as { code?: string })?.code === "P2025") throw notFound("project_not_found", "Project not found");
-    throw err;
-  }
+    try {
+      return await tx.project.update({
+        where: { id: projectId },
+        data,
+        include: { repository: true },
+      });
+    } catch (err) {
+      if ((err as { code?: string })?.code === "P2025") throw notFound("project_not_found", "Project not found");
+      throw err;
+    }
+  });
 }
 
 /** Enqueues asynchronous teardown (vectors, workspace, rows) in the worker. */

@@ -1,10 +1,10 @@
 generator client {
-  provider            = "prisma-client"
-  output              = "../src/generated/prisma"
-  runtime             = "nodejs"
-  moduleFormat        = "esm"
+  provider               = "prisma-client"
+  output                 = "../src/generated/prisma"
+  runtime                = "nodejs"
+  moduleFormat           = "esm"
   generatedFileExtension = "ts"
-  importFileExtension = "ts"
+  importFileExtension    = "ts"
 }
 
 datasource db {
@@ -129,52 +129,52 @@ enum JobType {
 }
 
 model Project {
-  id          String          @id @default(cuid())
-  name        String
-  slug        String          @unique
-  description String?
-  provider    ProjectProvider
-  repoUrl     String
-  defaultBranch String         @default("main")
-  status      ProjectStatus   @default(created)
-  createdAt   DateTime        @default(now())
-  updatedAt   DateTime        @updatedAt
+  id            String          @id @default(cuid())
+  name          String
+  slug          String          @unique
+  description   String?
+  provider      ProjectProvider
+  repoUrl       String
+  defaultBranch String          @default("main")
+  status        ProjectStatus   @default(created)
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
 
   // Embedding configuration (per project/index). Empty means "use system
   // defaults from environment".
-  embeddingProvider String?
-  embeddingApiUrl   String?
-  embeddingApiKeyEnc String?
-  embeddingModel    String?
+  embeddingProvider   String?
+  embeddingApiUrl     String?
+  embeddingApiKeyEnc  String?
+  embeddingModel      String?
   embeddingDimensions Int?
-  embeddingBatchSize Int?
-  embeddingVersion  Int? // increments when the model changes; never mixed in one collection
+  embeddingBatchSize  Int?
+  embeddingVersion    Int? // increments when the model changes; never mixed in one collection
 
-  repository Repository?
-  files     File[]
-  symbols   Symbol[]
-  chunks    Chunk[]
-  jobs      Job[]
-  apiKeys   ApiKey[]
+  repository    Repository?
+  files         File[]
+  symbols       Symbol[]
+  chunks        Chunk[]
+  jobs          Job[]
+  apiKeys       ApiKey[]
   evalQuestions EvalQuestion[]
 
   @@map("project")
 }
 
 model Repository {
-  id                  String          @id @default(cuid())
-  projectId           String          @unique
-  project             Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  provider            ProjectProvider
-  url                 String
-  branch              String
+  id                   String          @id @default(cuid())
+  projectId            String          @unique
+  project              Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  provider             ProjectProvider
+  url                  String
+  branch               String
   credentialsEncrypted String? // AES-256-GCM encrypted, never plaintext
-  lastKnownCommit     String?
-  lastSuccessfulSync  DateTime?
-  syncStatus          ProjectStatus   @default(created)
-  syncError           String?
-  createdAt           DateTime        @default(now())
-  updatedAt           DateTime        @updatedAt
+  lastKnownCommit      String?
+  lastSuccessfulSync   DateTime?
+  syncStatus           ProjectStatus   @default(created)
+  syncError            String?
+  createdAt            DateTime        @default(now())
+  updatedAt            DateTime        @updatedAt
 
   files   File[]
   commits Commit[]
@@ -183,27 +183,28 @@ model Repository {
 }
 
 model File {
-  id               String     @id @default(cuid())
-  projectId        String
-  project          Project    @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  repositoryId     String
-  repository       Repository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
-  path             String
-  language         String
-  hash             String
-  size             Int
-  status           FileStatus @default(indexed)
-  error            String?
+  id                String     @id @default(cuid())
+  projectId         String
+  project           Project    @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  repositoryId      String
+  repository        Repository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  path              String
+  language          String
+  hash              String
+  size              Int
+  status            FileStatus @default(indexed)
+  error             String?
   lastIndexedCommit String?
-  lastIndexedAt    DateTime?
-  createdAt        DateTime   @default(now())
-  updatedAt        DateTime   @updatedAt
+  lastIndexedAt     DateTime?
+  createdAt         DateTime   @default(now())
+  updatedAt         DateTime   @updatedAt
 
   symbols Symbol[]
   chunks  Chunk[]
 
   @@unique([repositoryId, path])
   @@index([projectId])
+  @@index([projectId, status], map: "file_projectId_status_idx")
   @@map("file")
 }
 
@@ -220,26 +221,39 @@ model Symbol {
   startLine     Int
   endLine       Int
   parentName    String?
-  metadata      Json? // { calls: string[], imports: string[], implements: string[], extends: string[], doc: string? }
+  // Stored shape written by the indexer:
+  //   { calls: string[], imports: string[], extends: string[], implements: string[] }
+  metadata      Json?
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
+
+  // Generated column (to_tsvector('simple', "name")), maintained by PostgreSQL
+  // and never written by the client. Backs lexical symbol-name search.
+  nameTsv Unsupported("tsvector")? @map("name_tsv")
 
   chunks Chunk[]
 
   @@index([projectId, qualifiedName])
+  // The database index (20260920000000_lexical_search) uses text_pattern_ops
+  // for LIKE-prefix lookups. Prisma 7.10 cannot express that operator class
+  // (`ops: TextPatternOps` fails validation), so it is declared here by name
+  // only; `migrate dev` may propose recreating it as a plain btree — do not
+  // apply that change without re-adding text_pattern_ops in SQL.
+  @@index([qualifiedName], map: "symbol_qualified_name_prefix_idx")
   @@index([projectId, name])
   @@index([fileId])
+  @@index([nameTsv], type: Gin, map: "symbol_name_tsv_idx")
   @@map("symbol")
 }
 
 model Chunk {
-  id               String     @id @default(cuid())
+  id               String      @id @default(cuid())
   projectId        String
-  project          Project    @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  project          Project     @relation(fields: [projectId], references: [id], onDelete: Cascade)
   fileId           String
-  file             File       @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  file             File        @relation(fields: [fileId], references: [id], onDelete: Cascade)
   symbolId         String?
-  symbol           Symbol?    @relation(fields: [symbolId], references: [id], onDelete: Cascade)
+  symbol           Symbol?     @relation(fields: [symbolId], references: [id], onDelete: Cascade)
   content          String
   contentHash      String
   chunkType        ChunkType
@@ -249,11 +263,22 @@ model Chunk {
   embeddingVersion Int?
   status           ChunkStatus @default(pending)
   error            String?
-  createdAt        DateTime   @default(now())
-  updatedAt        DateTime   @updatedAt
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
+
+  // Generated column: to_tsvector('simple', "content" || ' ' ||
+  // regexp_replace("content", '[^[:alnum:]]+', ' ', 'g')) — the punctuation-
+  // split copy makes dotted identifiers like `svc.cancelOrder` match a bare
+  // `cancelOrder` query (see 20261212000000_lexical_identifier_tokens).
+  // Maintained by PostgreSQL and never written by the client. Backs lexical
+  // full-text search.
+  contentTsv Unsupported("tsvector")? @map("content_tsv")
 
   @@unique([fileId, contentHash, startLine])
   @@index([projectId])
+  @@index([symbolId], map: "chunk_symbolId_idx")
+  @@index([fileId, startLine], map: "chunk_fileId_startLine_idx")
+  @@index([contentTsv], type: Gin, map: "chunk_content_tsv_idx")
   @@map("chunk")
 }
 
@@ -287,32 +312,35 @@ model Job {
   updatedAt   DateTime  @updatedAt
 
   @@index([projectId, createdAt])
+  @@index([status], map: "job_status_idx")
+  @@index([projectId, status], map: "job_projectId_status_idx")
   @@map("job")
 }
 
 model ApiKey {
-  id          String    @id @default(cuid())
-  name        String
-  keyPrefix   String
-  keyHash     String    @unique
-  projectId   String?
-  project     Project?  @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  lastUsedAt  DateTime?
-  revokedAt   DateTime?
-  createdAt   DateTime  @default(now())
+  id         String    @id @default(cuid())
+  name       String
+  keyPrefix  String
+  keyHash    String    @unique
+  projectId  String?
+  project    Project?  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  lastUsedAt DateTime?
+  revokedAt  DateTime?
+  createdAt  DateTime  @default(now())
 
+  @@index([keyPrefix], map: "api_key_keyPrefix_idx")
   @@map("api_key")
 }
 
 model WebhookDelivery {
-  id           String   @id @default(cuid())
-  provider     String
-  deliveryId   String?
-  projectId    String?
-  event        String?
-  status       String // received | processed | ignored | failed
-  error        String?
-  createdAt    DateTime @default(now())
+  id         String   @id @default(cuid())
+  provider   String
+  deliveryId String?
+  projectId  String?
+  event      String?
+  status     String // received | processed | ignored | failed
+  error      String?
+  createdAt  DateTime @default(now())
 
   @@unique([provider, deliveryId])
   @@index([projectId, createdAt])
@@ -320,10 +348,10 @@ model WebhookDelivery {
 }
 
 model MetricEvent {
-  id        String   @id @default(cuid())
-  name      String // embedding_latency_ms | qdrant_latency_ms | search_latency_ms | indexing_duration_ms | embedding_failures | job_failures | queue_depth | ...
-  projectId String?
-  value     Float
+  id         String   @id @default(cuid())
+  name       String // embedding_latency_ms | qdrant_latency_ms | search_latency_ms | indexing_duration_ms | embedding_failures | job_failures | queue_depth | ...
+  projectId  String?
+  value      Float
   recordedAt DateTime @default(now())
 
   @@index([name, recordedAt])
@@ -331,6 +359,9 @@ model MetricEvent {
   @@map("metric_event")
 }
 
+// Reserved for a future eval UI. The eval harness currently reads JSON files
+// (scripts/eval.ts), so nothing writes or reads this table yet; it is kept in
+// place rather than dropped in a hardening pass.
 model EvalQuestion {
   id            String   @id @default(cuid())
   projectId     String

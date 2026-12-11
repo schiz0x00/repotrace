@@ -140,6 +140,23 @@ services:
     # the default 10s stop grace would SIGKILL it mid-shutdown.
     stop_grace_period: 45s
 
+  # Opt-in deterministic mock embeddings for a no-setup trial (`docker
+  # compose --profile mock up -d` with EMBEDDING_API_URL=http://mock-embeddings:11435,
+  # EMBEDDING_MODEL=mock-embed-64, EMBEDDING_DIMENSIONS=64 in .env). Runs the
+  # bundled mock server from the already-built image: it listens on
+  # 0.0.0.0:11435 inside the container (script args: port, dimensions),
+  # is NOT published to the host, and runs as the image's non-root user.
+  # Its vectors are hash-derived and meaningless — semantic ranking under
+  # the mock is not representative (see README Quickstart).
+  mock-embeddings:
+    <<: *app-service
+    profiles: ["mock"]
+    user: nextjs
+    command: ["node", "scripts/mock-embeddings.mjs", "11435", "64"]
+    restart: unless-stopped
+    healthcheck:
+      disable: true
+
 volumes:
   pgdata:
   qdrantdata:

@@ -68,6 +68,9 @@ COPY --from=builder --chown=nextjs:nextjs /app/next.config.ts ./next.config.ts
 COPY --from=builder --chown=nextjs:nextjs /app/package.json ./package.json
 COPY --from=builder --chown=nextjs:nextjs /app/tsconfig.json ./tsconfig.json
 COPY --from=builder --chown=nextjs:nextjs /app/src ./src
+# The opt-in `mock` Compose profile runs the deterministic mock embedding
+# server from this image (scripts/mock-embeddings.mjs); ship just that script.
+COPY --from=builder --chown=nextjs:nextjs /app/scripts/mock-embeddings.mjs ./scripts/mock-embeddings.mjs
 COPY --from=builder --chown=nextjs:nextjs /app/prisma ./prisma
 COPY --from=builder --chown=nextjs:nextjs /app/prisma.config.ts ./prisma.config.ts
 COPY --from=builder --chown=nextjs:nextjs /app/.env.example ./.env.example
@@ -88,5 +91,8 @@ HEALTHCHECK --interval=30s --timeout=10s --retries=3 --start-period=40s \
 
 # Direct node invocation of Next's CLI (the same file node_modules/.bin/next
 # points at): no npm/shell wrapper between PID 1 and the server, so
-# `docker stop` signals reach Next's own graceful shutdown.
+# `docker stop` signals reach Next's own graceful shutdown. Note: Next's
+# handler closes the server then exits 143 (128+SIGTERM) by design — see
+# "App container exit code on stop" in README.md. Do not set
+# NEXT_MANUAL_SIG_HANDLE; that would remove the graceful close entirely.
 CMD ["node", "node_modules/next/dist/bin/next", "start"]

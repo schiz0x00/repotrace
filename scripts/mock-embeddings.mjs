@@ -72,6 +72,26 @@ const server = createServer((req, res) => {
   });
 });
 
-server.listen(port, () => {
-  console.log(`[mock-embeddings] listening on :${port} (dimensions=${dims})`);
+// Bind explicitly on all IPv4 interfaces: inside Docker Compose the app and
+// worker containers reach this server as http://mock-embeddings:11435, and
+// a loopback bind would be unreachable from them.
+server.listen(port, "0.0.0.0", () => {
+  console.log(`[mock-embeddings] listening on 0.0.0.0:${port} (dimensions=${dims})`);
 });
+
+let shuttingDown = false;
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[mock-embeddings] received ${signal}, shutting down`);
+  const force = setTimeout(() => {
+    server.closeAllConnections?.();
+    process.exit(0);
+  }, 5000);
+  server.close(() => {
+    clearTimeout(force);
+    process.exit(0);
+  });
+}
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));

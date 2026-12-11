@@ -575,6 +575,16 @@ describe("parser", () => {
       expect(parsed.chunks.map((c) => c.content).join("\n")).toContain("impl T");
     });
 
+    it("does not emit a duplicate module symbol for a Rust impl of a local enum", () => {
+      const parsed = parseFile("a.rs", "enum E { A, B }\nimpl E {\n  fn m(&self) { helper(); }\n}\n");
+      const es = parsed.symbols.filter((s) => s.qualifiedName === "E");
+      expect(es).toHaveLength(1);
+      expect(es[0].kind).toBe("enum");
+      expect(symbol(parsed, "E.m")!.kind).toBe("method");
+      expect(symbol(parsed, "E.m")!.parentName).toBe("E");
+      expect(symbol(parsed, "E.m")!.calls).toEqual(["helper"]);
+    });
+
     it("keeps a Rust impl symbol when the type is declared in another file", () => {
       const parsed = parseFile("a.rs", "impl External {\n  fn m(&self) { helper(); }\n}\n");
       expect(parsed.symbols.filter((s) => s.qualifiedName === "External")).toHaveLength(1);
@@ -591,6 +601,14 @@ describe("parser", () => {
       expect(parsed.symbols.map((s) => s.qualifiedName)).toEqual(["Title", "Real"]);
       const titleChunk = parsed.chunks.find((c) => c.symbolName === "docs:Title")!;
       expect(titleChunk.content).toContain("# not a heading");
+    });
+
+    it("does not close a backtick fence with a tilde fence line", () => {
+      const parsed = parseMarkdown(
+        "docs/d.md",
+        "# Title\n\n```\n~~~\n# not a heading\n```\n\n## Real\n\ntext\n",
+      );
+      expect(parsed.symbols.map((s) => s.qualifiedName)).toEqual(["Title", "Real"]);
     });
   });
 });

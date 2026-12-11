@@ -209,7 +209,9 @@ export function parseFile(path: string, content: string): ParsedFile {
   // type: drop it and reparent its methods onto the type declaration.
   for (const d of [...decls]) {
     if (d.node.type !== "impl_item") continue;
-    const typeDecl = decls.find((o) => o !== d && o.qualifiedName === d.qualifiedName && o.kind === "class");
+    const typeDecl = decls.find(
+      (o) => o !== d && o.qualifiedName === d.qualifiedName && (o.kind === "class" || o.kind === "enum"),
+    );
     if (!typeDecl) continue;
     for (const child of decls) {
       if (child.parent === d) {
@@ -686,10 +688,18 @@ export function parseMarkdown(_path: string, content: string): ParsedFile {
     );
   };
 
-  let inFence = false;
+  // A fence is closed only by a run of the SAME marker character at least as
+  // long as the opening run (CommonMark): a `~~~` line inside a ``` block is
+  // content, not the closing fence.
+  let fence: { marker: string; length: number } | null = null;
   for (let i = 0; i < lines.length; i++) {
-    if (/^\s*(```|~~~)/.test(lines[i])) inFence = !inFence;
-    if (inFence) continue; // `# comment` inside a code block is not a heading
+    const fenceRun = lines[i].match(/^\s*(`{3,}|~{3,})/)?.[1];
+    if (fenceRun) {
+      if (!fence) fence = { marker: fenceRun[0], length: fenceRun.length };
+      else if (fenceRun[0] === fence.marker && fenceRun.length >= fence.length) fence = null;
+      continue;
+    }
+    if (fence) continue; // `# comment` inside a code block is not a heading
     const match = lines[i].match(/^(#{1,6})\s+(.+?)\s*#*\s*$/);
     if (match) {
       flush(i - 1);

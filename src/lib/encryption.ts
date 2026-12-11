@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { env } from "@/lib/env";
+import { unavailable } from "@/lib/errors";
 
 const ALGO = "aes-256-gcm";
 const IV_LEN = 12;
@@ -10,41 +11,37 @@ const TAG_LEN = 16;
  * Format: base64(iv | ciphertext | tag) with a fresh 96-bit IV per message.
  */
 export function encryptSecret(plaintext: string): string {
-  const key = deriveKey();
   const iv = randomBytes(IV_LEN);
-  const cipher = createCipheriv(ALGO, key, iv);
-  const ct = cipher.update(plaintext);
-  cipher.final();
-  const tag = cipher.getAuthTag();
-  return Buffer.concat([iv, ct, tag]).toString("base64");
+  const cipher = createCipheriv(ALGO, encryptionKey(), iv);
+  const ct = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  return Buffer.concat([iv, ct, cipher.getAuthTag()]).toString("base64");
 }
 
-/** Decrypts a value produced by {@link encryptSecret}. */
+/** Decrypts a value produced by {@link encryptSecret}; throws when tampered. */
 export function decryptSecret(encoded: string): string {
-  const key = deriveKey();
   const raw = Buffer.from(encoded, "base64");
+  if (raw.length < IV_LEN + TAG_LEN) throw new Error("Encrypted value is malformed");
   const iv = raw.subarray(0, IV_LEN);
   const tag = raw.subarray(raw.length - TAG_LEN);
   const ct = raw.subarray(IV_LEN, raw.length - TAG_LEN);
-  const decipher = createDecipheriv(ALGO, key, iv);
+  const decipher = createDecipheriv(ALGO, encryptionKey(), iv);
   decipher.setAuthTag(tag);
-  const out = decipher.update(ct);
-  return Buffer.concat([out, decipher.final()]).toString("utf8");
+  return Buffer.concat([decipher.update(ct), decipher.final()]).toString("utf8");
 }
 
-let cachedKey: Buffer | undefined;
+/** True when REPO_CREDENTIALS_KEY is set, i.e. secrets can be stored. */
+export function encryptionConfigured(): boolean {
+  return env().REPO_CREDENTIALS_KEY !== "";
+}
 
-function deriveKey(): Buffer {
-  if (cachedKey) return cachedKey;
+function encryptionKey(): Buffer {
   const b64 = env().REPO_CREDENTIALS_KEY;
   if (!b64) {
-    throw new Error(
-      "REPO_CREDENTIALS_KEY is not configured; set it to a base64-encoded 32-byte key (openssl rand -base64 32)",
+    throw unavailable(
+      "encryption_not_configured",
+      "Storing credentials requires REPO_CREDENTIALS_KEY (a base64-encoded 32-byte key: openssl rand -base64 32)",
     );
   }
-  cachedKey = Buffer.from(b64, "base64");
-  if (cachedKey.length !== 32) {
-    throw new Error("REPO_CREDENTIALS_KEY must decode to exactly 32 bytes");
-  }
-  return cachedKey;
+  // Length is validated by env(); a wrong size cannot reach this point.
+  return Buffer.from(b64, "base64");
 }

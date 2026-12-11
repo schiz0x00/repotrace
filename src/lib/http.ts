@@ -1,23 +1,52 @@
-import { errorBody, statusOf } from "@/lib/errors";
+import { AppError, badRequest, errorBody, statusOf } from "@/lib/errors";
 
-export type RouteHandler = (
-  request: Request,
-  params: Record<string, string | undefined>,
-) => Promise<Response>;
+/**
+ * Every JSON body this API accepts is a small configuration object (the
+ * largest fields are capped by zod at a few KB), so cap the raw body far
+ * above any legitimate payload instead of buffering an unbounded request
+ * into memory.
+ */
+export const MAX_JSON_BODY_BYTES = 1024 * 1024;
+
+async function readBodyText(request: Request): Promise<string> {
+  const body = request.body;
+  if (!body) return "";
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_JSON_BODY_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      throw new AppError(
+        413,
+        "payload_too_large",
+        `Request body exceeds the ${MAX_JSON_BODY_BYTES}-byte limit`,
+      );
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+export type RouteHandler = (request: Request) => Promise<Response>;
 
 /**
  * Wraps a route handler with consistent error serialization and logging.
- * Internal errors are logged with their message but the client receives a
- * generic response (no internals leak).
+ * Internal errors are logged server-side; the client receives a generic
+ * response (no internals leak).
  */
 export function route(handler: RouteHandler): RouteHandler {
-  return async (request: Request, params: Record<string, string | undefined>) => {
+  return async (request: Request) => {
     try {
-      return await handler(request, params);
+      return await handler(request);
     } catch (err) {
       const status = statusOf(err);
       if (status >= 500) {
-        console.error(`[route:error] ${request.method} ${request.url} -> ${(err as Error).message}`);
+        const { pathname } = new URL(request.url);
+        console.error(`[route:error] ${request.method} ${pathname} -> ${(err as Error)?.message ?? err}`);
       }
       return Response.json(errorBody(err), { status });
     }
@@ -28,20 +57,31 @@ export function json(data: unknown, status = 200): Response {
   return Response.json(data, { status });
 }
 
-/** Parses and validates a JSON body; throws a 400 AppError on malformed input. */
+/**
+ * Parses a JSON body; throws a 400 AppError on malformed input and a 413
+ * when the body exceeds {@link MAX_JSON_BODY_BYTES}.
+ */
 export async function jsonBody(request: Request): Promise<unknown> {
+  const text = await readBodyText(request);
   try {
-    return await request.json();
+    return JSON.parse(text);
   } catch {
-    throw Object.assign(new Error("Request body must be valid JSON"), { status: 400 });
+    throw badRequest("invalid_json", "Request body must be valid JSON");
   }
 }
 
-export function getParam(
-  params: Record<string, string | undefined>,
-  name: string,
-): string {
-  const value = params[name];
-  if (!value) throw Object.assign(new Error(`Missing route parameter: ${name}`), { status: 404 });
-  return value;
+/** Like {@link jsonBody}, but an empty body is treated as `{}`. */
+export async function optionalJsonBody(request: Request): Promise<unknown> {
+  const text = await readBodyText(request);
+  if (!text.trim()) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw badRequest("invalid_json", "Request body must be valid JSON");
+  }
+}
+
+/** Collects a URL's query string into a plain object for Zod parsing. */
+export function queryParams(request: Request): Record<string, string> {
+  return Object.fromEntries(new URL(request.url).searchParams);
 }

@@ -36,9 +36,25 @@ export interface MetricSummary {
   p95: number;
 }
 
+/** Summarizes a list of samples; null when there are none. */
+export function summarize(samples: number[]): MetricSummary | null {
+  if (samples.length === 0) return null;
+  const values = [...samples].sort((a, b) => a - b);
+  const sum = values.reduce((a, b) => a + b, 0);
+  return {
+    count: values.length,
+    sum,
+    avg: sum / values.length,
+    min: values[0],
+    max: values[values.length - 1],
+    // Nearest-rank percentile.
+    p95: values[Math.max(0, Math.ceil(values.length * 0.95) - 1)],
+  };
+}
+
 /**
- * Aggregates metric events recorded over the last `hours` (default 24h).
- * Latency metrics are averaged; counters are summed.
+ * Aggregates metric events recorded over the last `hours` (default 24h),
+ * optionally restricted to one project.
  */
 export async function metricSummaries(
   hours = 24,
@@ -52,24 +68,32 @@ export async function metricSummaries(
       ...(projectId ? { projectId } : {}),
     },
     select: { name: true, value: true },
-    orderBy: { recordedAt: "asc" },
   });
   const groups = new Map<string, number[]>();
   for (const e of events) {
-    groups.set(e.name, [...(groups.get(e.name) ?? []), e.value]);
+    const group = groups.get(e.name);
+    if (group) group.push(e.value);
+    else groups.set(e.name, [e.value]);
   }
   const out: Record<string, MetricSummary> = {};
   for (const [name, values] of groups) {
-    values.sort((a, b) => a - b);
-    const sum = values.reduce((a, b) => a + b, 0);
-    out[name] = {
-      count: values.length,
-      sum,
-      avg: sum / values.length,
-      min: values[0],
-      max: values[values.length - 1],
-      p95: values[Math.min(values.length - 1, Math.floor(values.length * 0.95))],
-    };
+    const summary = summarize(values);
+    if (summary) out[name] = summary;
   }
   return out;
+}
+
+/**
+ * Deletes metric events and webhook delivery records older than
+ * `retentionDays`, so both tables stay bounded. Returns rows removed.
+ */
+export async function pruneObservabilityData(retentionDays: number): Promise<number> {
+  if (retentionDays <= 0) return 0;
+  const cutoff = new Date(Date.now() - retentionDays * 24 * 3600_000);
+  const db = prisma();
+  const [metrics, deliveries] = await Promise.all([
+    db.metricEvent.deleteMany({ where: { recordedAt: { lt: cutoff } } }),
+    db.webhookDelivery.deleteMany({ where: { createdAt: { lt: cutoff } } }),
+  ]);
+  return metrics.count + deliveries.count;
 }

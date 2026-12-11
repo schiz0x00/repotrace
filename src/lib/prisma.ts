@@ -1,26 +1,19 @@
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "@/generated/prisma/client";
+import { env } from "@/lib/env";
 
 declare global {
-  // eslint-disable-next-line no-var
   var __repotracePrisma: PrismaClient | undefined;
 }
 
-function createClient(): PrismaClient {
-  const adapter = new PrismaPg({
-    connectionString: process.env.DATABASE_URL!,
-  });
-  return new PrismaClient({ adapter });
-}
-
 /**
- * Singleton PrismaClient. In Next.js dev the client is cached on globalThis so
- * hot reloads do not exhaust database connections.
+ * Process-wide PrismaClient. Cached on globalThis so the connection pool is
+ * created exactly once — per process in production, and across hot reloads in
+ * Next.js dev.
  */
 export function prisma(): PrismaClient {
-  if (process.env.NODE_ENV === "production") return createClient();
-  if (!globalThis.__repotracePrisma) {
-    globalThis.__repotracePrisma = createClient();
-  }
+  globalThis.__repotracePrisma ??= new PrismaClient({
+    adapter: new PrismaPg({ connectionString: env().DATABASE_URL }),
+  });
   return globalThis.__repotracePrisma;
 }

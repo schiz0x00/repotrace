@@ -16,7 +16,7 @@ export async function GET(request: Request, context: { params: Promise<{ idOrSlu
     const project = await requireProjectByIdOrSlug(idOrSlug);
     const { secret, source } = webhookSecretFor(project.id);
     const base = env().BETTER_AUTH_URL.replace(/\/+$/, "");
-    return json({
+    const response = json({
       webhook: {
         url: `${base}/api/v1/webhooks/github`,
         secret,
@@ -25,5 +25,8 @@ export async function GET(request: Request, context: { params: Promise<{ idOrSlu
         contentType: "application/json",
       },
     });
+    // Carries a signing secret; never let a cache store the response.
+    response.headers.set("cache-control", "private, no-store");
+    return response;
   })(request);
 }

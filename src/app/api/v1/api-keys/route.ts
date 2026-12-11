@@ -48,9 +48,12 @@ export async function POST(request: Request) {
       data: { name: body.name, keyPrefix: prefix, keyHash: hash, projectId },
       select: { id: true, name: true, projectId: true },
     });
-    return json(
+    const response = json(
       { apiKey: { id: created.id, name: created.name, key: plaintext, prefix, projectId: created.projectId } },
       201,
     );
+    // The plaintext key is shown exactly once; never let a cache store it.
+    response.headers.set("cache-control", "private, no-store");
+    return response;
   })(request);
 }

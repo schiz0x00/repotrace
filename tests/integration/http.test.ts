@@ -15,7 +15,9 @@ vi.mock("@/lib/jobs/queue", async (importOriginal) => {
     },
   };
 });
+import { resetEnvCache } from "@/lib/env";
 import { GET as listApiKeys, POST as createApiKeyRoute } from "@/app/api/v1/api-keys/route";
+import { GET as getProjectWebhook } from "@/app/api/v1/projects/[idOrSlug]/webhook/route";
 import { GET as health } from "@/app/api/v1/health/route";
 import { GET as listProjects, POST as createProjectRoute } from "@/app/api/v1/projects/route";
 import {
@@ -53,6 +55,14 @@ describe.runIf(run)("HTTP layer via direct route-handler calls", () => {
   const projectIds: string[] = [];
   const apiKeyIds: string[] = [];
   const jobIds: string[] = [];
+  const sessionUserIds: string[] = [];
+  const originalSignupMode = process.env.SIGNUP_MODE;
+  let sessionCookie = "";
+
+  function setSignupMode(mode: "open" | "closed" | "first-user"): void {
+    process.env.SIGNUP_MODE = mode;
+    resetEnvCache();
+  }
 
   async function makeApiKey(projectId: string | null): Promise<string> {
     const { prisma } = await import("@/lib/prisma");
@@ -74,6 +84,29 @@ describe.runIf(run)("HTTP layer via direct route-handler calls", () => {
     projectIds.push(a.id, b.id);
     scopedKey = await makeApiKey(a.id);
     unscopedKey = await makeApiKey(null);
+
+    // A real dashboard session for the session-only endpoints, created with
+    // registration explicitly open (the shared database may already hold
+    // accounts), and removed again in afterAll.
+    setSignupMode("open");
+    const { auth } = await import("@/lib/auth");
+    const email = `http-session-${randomSuffix()}@example.com`;
+    const password = "Repotrace-Test-123!";
+    const createdUser = await auth.api.signUpEmail({
+      body: { name: "HTTP Session User", email, password },
+    });
+    sessionUserIds.push(createdUser.user.id);
+    // The session cookie value is signed by better-auth, so grab it from the
+    // sign-in response's set-cookie header rather than using the raw token.
+    const signIn = await auth.handler(
+      new Request("http://localhost:3000/api/auth/sign-in/email", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email, password }),
+      }),
+    );
+    sessionCookie = (signIn.headers.get("set-cookie") ?? "").split(";")[0];
+    expect(sessionCookie).toContain("better-auth.session_token=");
   });
 
   afterAll(async () => {
@@ -81,6 +114,10 @@ describe.runIf(run)("HTTP layer via direct route-handler calls", () => {
     const { cancelJob, jobQueue } = await import("@/lib/jobs/queue");
     for (const jobId of jobIds) await cancelJob(jobId).catch(() => undefined);
     for (const id of apiKeyIds) await prisma().apiKey.deleteMany({ where: { id } });
+    for (const id of sessionUserIds) await prisma().user.deleteMany({ where: { id } });
+    if (originalSignupMode === undefined) delete process.env.SIGNUP_MODE;
+    else process.env.SIGNUP_MODE = originalSignupMode;
+    resetEnvCache();
     for (const id of projectIds) await cleanupProject(id);
     await jobQueue().close().catch(() => undefined);
     await prisma().$disconnect().catch(() => undefined);
@@ -174,6 +211,34 @@ describe.runIf(run)("HTTP layer via direct route-handler calls", () => {
       jsonRequest(`${BASE}/api/v1/api-keys`, scopedKey, "POST", { name: "nope" }),
     );
     expect(createKey.status).toBe(403);
+  });
+
+  it("session-only secret endpoints send cache-control: private, no-store", async () => {
+    // POST /api/v1/api-keys returns a plaintext key exactly once.
+    const createdKey = await createApiKeyRoute(
+      new Request(`${BASE}/api/v1/api-keys`, {
+        method: "POST",
+        headers: { cookie: sessionCookie, "content-type": "application/json" },
+        body: JSON.stringify({ name: `http-cache-test-${randomSuffix()}` }),
+      }),
+    );
+    expect(createdKey.status).toBe(201);
+    expect(createdKey.headers.get("cache-control")).toBe("private, no-store");
+    const createdKeyBody = await createdKey.json();
+    expect(typeof createdKeyBody.apiKey.key).toBe("string");
+    apiKeyIds.push(createdKeyBody.apiKey.id);
+
+    // GET /api/v1/projects/:slug/webhook returns the signing secret.
+    const webhook = await getProjectWebhook(
+      new Request(`${BASE}/api/v1/projects/${projectA.slug}/webhook`, {
+        headers: { cookie: sessionCookie },
+      }),
+      params(projectA.slug),
+    );
+    expect(webhook.status).toBe(200);
+    expect(webhook.headers.get("cache-control")).toBe("private, no-store");
+    const webhookBody = await webhook.json();
+    expect(typeof webhookBody.webhook.secret).toBe("string");
   });
 
   it("lets an unscoped key create a project and trigger a reindex job", async () => {

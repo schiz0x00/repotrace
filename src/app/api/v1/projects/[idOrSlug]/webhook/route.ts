@@ -1,23 +1,29 @@
-import { route, json, getParam } from "@/lib/http";
-import { requireScopedProject } from "@/lib/api/guard";
+import { requireSession } from "@/lib/api/guard";
 import { env } from "@/lib/env";
-import { generateWebhookSecret } from "@/lib/github/webhook";
+import { webhookSecretFor } from "@/lib/github/webhook";
+import { json, route } from "@/lib/http";
+import { requireProjectByIdOrSlug } from "@/lib/projects/service";
 
-export const runtime = "nodejs";
-
-/** GET /api/v1/projects/:idOrSlug/webhook — webhook endpoint configuration */
+/**
+ * GET /api/v1/projects/:idOrSlug/webhook — webhook endpoint configuration.
+ * Returns a signing secret, so it requires a dashboard session; API keys
+ * (even project-scoped ones for this project) must never receive it.
+ */
 export async function GET(request: Request, context: { params: Promise<{ idOrSlug: string }> }) {
   return route(async (req) => {
+    await requireSession(req);
     const { idOrSlug } = await context.params;
-    const { project } = await requireScopedProject(req, getParam({ idOrSlug }, "idOrSlug"));
-    const base = env().BETTER_AUTH_URL.replace(/\/$/, "");
+    const project = await requireProjectByIdOrSlug(idOrSlug);
+    const { secret, source } = webhookSecretFor(project.id);
+    const base = env().BETTER_AUTH_URL.replace(/\/+$/, "");
     return json({
       webhook: {
         url: `${base}/api/v1/webhooks/github`,
-        secret: generateWebhookSecret(project.id),
+        secret,
+        secretSource: source,
         events: ["push"],
         contentType: "application/json",
       },
     });
-  })(request, {});
+  })(request);
 }

@@ -1,21 +1,25 @@
-import { route, json, getParam } from "@/lib/http";
-import { requirePrincipal } from "@/lib/api/guard";
+import { requireSession } from "@/lib/api/guard";
+import { notFound } from "@/lib/errors";
+import { json, route } from "@/lib/http";
 import { prisma } from "@/lib/prisma";
 
-export const runtime = "nodejs";
-
-/** DELETE /api/v1/api-keys/:id — revoke a machine credential */
+/**
+ * DELETE /api/v1/api-keys/:id — revoke a machine credential (session required).
+ * Revoking an already-revoked key is idempotent and keeps its original
+ * `revokedAt`; an unknown id is a 404.
+ */
 export async function DELETE(request: Request, context: { params: Promise<{ id: string }> }) {
   return route(async (req) => {
-    const principal = await requirePrincipal(req);
-    if (principal.type === "api_key") {
-      return json({ error: { code: "forbidden", message: "API keys cannot revoke keys" } }, 403);
-    }
+    await requireSession(req);
     const { id } = await context.params;
-    await prisma().apiKey.update({
-      where: { id: getParam({ id }, "id") },
-      data: { revokedAt: new Date() },
-    });
+    const key = await prisma().apiKey.findUnique({ where: { id }, select: { revokedAt: true } });
+    if (!key) throw notFound("api_key_not_found", "API key not found");
+    if (!key.revokedAt) {
+      await prisma().apiKey.updateMany({
+        where: { id, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+    }
     return json({ revoked: true });
-  })(request, {});
+  })(request);
 }

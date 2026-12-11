@@ -1,30 +1,28 @@
 import { z } from "zod";
-import { route, json, jsonBody, getParam } from "@/lib/http";
 import { requireScopedProject } from "@/lib/api/guard";
+import { json, optionalJsonBody, route } from "@/lib/http";
 import { enqueueJob } from "@/lib/jobs/queue";
 import type { JobType } from "@/generated/prisma/enums";
 
-export const runtime = "nodejs";
+const reindexBodySchema = z.strictObject({
+  type: z.enum(["initial", "incremental", "full", "reembed"]).default("incremental"),
+});
+
+const JOB_TYPE_BY_MODE: Record<z.infer<typeof reindexBodySchema>["type"], JobType> = {
+  initial: "initial_index",
+  incremental: "incremental_index",
+  full: "full_reindex",
+  reembed: "reembed",
+};
 
 /** POST /api/v1/projects/:idOrSlug/reindex — enqueue an indexing job */
 export async function POST(request: Request, context: { params: Promise<{ idOrSlug: string }> }) {
   return route(async (req) => {
     const { idOrSlug } = await context.params;
-    const { project } = await requireScopedProject(req, getParam({ idOrSlug }, "idOrSlug"));
-    const body = await jsonBody(req).catch(() => ({}));
-    const schema = z
-      .object({ type: z.enum(["initial", "incremental", "full", "reembed"]).default("full") })
-      .passthrough();
-    const { type } = schema.parse(body);
-    const jobType: JobType =
-      type === "incremental"
-        ? "incremental_index"
-        : type === "reembed"
-          ? "reembed"
-          : type === "initial"
-            ? "initial_index"
-            : "full_reindex";
+    const { project } = await requireScopedProject(req, idOrSlug, { write: true });
+    const { type } = reindexBodySchema.parse(await optionalJsonBody(req));
+    const jobType = JOB_TYPE_BY_MODE[type];
     const jobId = await enqueueJob(project.id, jobType, { dedupe: true });
     return json({ jobId, type: jobType }, 202);
-  })(request, {});
+  })(request);
 }

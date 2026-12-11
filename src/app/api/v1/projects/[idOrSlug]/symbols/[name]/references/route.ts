@@ -1,20 +1,24 @@
 import { z } from "zod";
-import { route, json, getParam } from "@/lib/http";
 import { requireScopedProject } from "@/lib/api/guard";
+import { json, queryParams, route } from "@/lib/http";
 import { findReferences } from "@/lib/search/structural";
 
-export const runtime = "nodejs";
+const referencesQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+});
 
 /** GET /api/v1/projects/:idOrSlug/symbols/:name/references */
-export async function GET(request: Request, context: { params: Promise<Record<string, string>> }) {
+export async function GET(
+  request: Request,
+  context: { params: Promise<{ idOrSlug: string; name: string }> },
+) {
   return route(async (req) => {
-    const params = await context.params;
-    const { project } = await requireScopedProject(req, getParam(params, "idOrSlug"));
-    const name = getParam(params, "name");
-    const limit = z.coerce.number().int().min(1).max(100).default(50).parse(
-      new URL(req.url).searchParams.get("limit") ?? undefined,
-    );
-    const refs = await findReferences(project.id, name, limit);
-    return json({ symbol: name, references: refs });
-  })(request, {});
+    const { idOrSlug, name } = await context.params;
+    const { project } = await requireScopedProject(req, idOrSlug);
+    // Same 500-char bound as the MCP tools and the symbols `q` parameter.
+    const symbolName = z.string().max(500).parse(name);
+    const { limit } = referencesQuerySchema.parse(queryParams(req));
+    const refs = await findReferences(project.id, symbolName, limit);
+    return json({ symbol: symbolName, references: refs });
+  })(request);
 }

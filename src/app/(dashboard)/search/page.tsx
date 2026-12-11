@@ -37,8 +37,9 @@ export default function SearchPage() {
 
 function SearchBody() {
   const searchParams = useSearchParams()
+  const projectParam = searchParams.get("project") ?? ""
   const [projects, setProjects] = React.useState<ProjectBrief[]>([])
-  const [project, setProject] = React.useState(searchParams.get("project") ?? "")
+  const [project, setProject] = React.useState(projectParam)
   const [query, setQuery] = React.useState("")
   const [mode, setMode] = React.useState("hybrid")
   const [result, setResult] = React.useState<SearchResponse | null>(null)
@@ -66,6 +67,17 @@ function SearchBody() {
       cancelled = true
     }
   }, [])
+
+  // The initial state above only captures the first ?project= value. A
+  // client-side navigation to /search?project=… while this page is already
+  // mounted (e.g. from the command palette) must reselect the project.
+  // Adjusting state during render (React's documented pattern for a changed
+  // input) avoids an effect-sync cascade.
+  const [lastProjectParam, setLastProjectParam] = React.useState(projectParam)
+  if (projectParam !== lastProjectParam) {
+    setLastProjectParam(projectParam)
+    if (projectParam) setProject(projectParam)
+  }
 
   const run = async () => {
     if (!project) {

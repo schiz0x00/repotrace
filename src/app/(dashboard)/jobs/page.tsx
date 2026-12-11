@@ -36,58 +36,45 @@ export default function JobsPage() {
   const [error, setError] = React.useState<string | null>(null)
 
   const fetchJobs = React.useCallback(() => getJobs(status), [status])
-  const inFlight = React.useRef(false)
-  // A reload requested while a fetch is running (e.g. right after
-  // cancel/retry, or a status-filter change) must not be dropped: it runs
-  // when the fetch settles, otherwise stale results show until the next tick.
-  const reloadQueued = React.useRef(false)
+  // Sequence guard (same pattern as FilesTab): overlapping polls are
+  // allowed, but only the latest request may apply its result. The previous
+  // in-flight/queued-reload guard dropped the queued reload when a filter
+  // change superseded the effect mid-fetch (its cleanup set `cancelled`,
+  // which also suppressed the queued re-tick), leaving stale-filter results
+  // on screen until the next 5s tick.
+  const runId = React.useRef(0)
 
   function load() {
-    if (inFlight.current) {
-      reloadQueued.current = true
-      return
-    }
-    inFlight.current = true
+    const id = ++runId.current
     fetchJobs()
       .then((data) => {
+        if (runId.current !== id) return
         setJobs(data.jobs)
         setError(null)
       })
-      .catch((err: Error) => setError(err.message))
+      .catch((err: Error) => {
+        if (runId.current === id) setError(err.message)
+      })
       .finally(() => {
-        inFlight.current = false
-        setLoading(false)
-        if (reloadQueued.current) {
-          reloadQueued.current = false
-          load()
-        }
+        if (runId.current === id) setLoading(false)
       })
   }
 
   React.useEffect(() => {
     let cancelled = false
     const tick = () => {
-      if (inFlight.current) {
-        reloadQueued.current = true
-        return
-      }
-      inFlight.current = true
+      const id = ++runId.current
       fetchJobs()
         .then((data) => {
-          if (cancelled) return
+          if (cancelled || runId.current !== id) return
           setJobs(data.jobs)
           setError(null)
         })
         .catch((err: Error) => {
-          if (!cancelled) setError(err.message)
+          if (!cancelled && runId.current === id) setError(err.message)
         })
         .finally(() => {
-          inFlight.current = false
-          if (!cancelled) setLoading(false)
-          if (!cancelled && reloadQueued.current) {
-            reloadQueued.current = false
-            tick()
-          }
+          if (!cancelled && runId.current === id) setLoading(false)
         })
     }
     tick()

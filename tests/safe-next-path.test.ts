@@ -27,6 +27,14 @@ describe("safeNextPath", () => {
     expect(safeNextPath("evil.example")).toBe("/");
   });
 
+  it("rejects auth pages written with trailing slashes", () => {
+    expect(safeNextPath("/login/")).toBe("/");
+    expect(safeNextPath("/signup/")).toBe("/");
+    expect(safeNextPath("/reset-password/?token=abc")).toBe("/");
+    // A trailing slash on a real target is left untouched.
+    expect(safeNextPath("/projects/order-service/")).toBe("/projects/order-service/");
+  });
+
   it("rejects values the URL parser would turn protocol-relative", () => {
     // WHATWG URL parsing strips tabs/newlines: new URL("/\t/evil.example")
     // resolves to https://evil.example/, and Next hard-navigates there.
@@ -54,6 +62,7 @@ describe("loginRedirectFor", () => {
     expect(loginRedirectFor("https://evil.example/phish")).toBe("/login");
     // An auth page as the deep link would loop the signed-in redirect.
     expect(loginRedirectFor("/login")).toBe("/login");
+    expect(loginRedirectFor("/login/")).toBe("/login");
     expect(loginRedirectFor("/login?next=/projects")).toBe("/login");
     expect(loginRedirectFor("/reset-password?token=abc")).toBe("/login");
   });

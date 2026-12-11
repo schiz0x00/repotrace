@@ -16,7 +16,10 @@ export function safeNextPath(value: string | null | undefined): string {
   // /login?next=/login would push the just-authenticated user straight back
   // onto the page they are already on (AuthRedirect keys its effect on the
   // pathname, so the query-only change may not even re-run it).
-  if (AUTH_PAGE_PATHS.has(value.split("?")[0])) return "/";
+  // Trailing slashes don't change the route ("/login/" is still the login
+  // page), so they must not slip past the auth-page check.
+  const pathPart = value.split("?")[0].replace(/\/+$/, "");
+  if (AUTH_PAGE_PATHS.has(pathPart)) return "/";
   return value;
 }
 

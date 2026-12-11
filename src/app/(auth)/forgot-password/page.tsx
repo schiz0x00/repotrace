@@ -22,9 +22,14 @@ export default function ForgotPasswordPage() {
   const [error, setError] = React.useState<string | null>(null)
   const [sent, setSent] = React.useState(false)
 
+  // Ref guard alongside `pending` state, so rapid repeats before a
+  // re-render cannot submit twice (same pattern as the project forms).
+  const submitInFlight = React.useRef(false)
+
   const onSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (pending) return
+    if (pending || submitInFlight.current) return
+    submitInFlight.current = true
     setPending(true)
     setError(null)
     try {
@@ -35,15 +40,18 @@ export default function ForgotPasswordPage() {
       if (error) {
         setError(errorMessage(error))
         setPending(false)
+        submitInFlight.current = false
         return
       }
     } catch (err) {
       setError(errorMessage(err))
       setPending(false)
+      submitInFlight.current = false
       return
     }
     setSent(true)
     setPending(false)
+    submitInFlight.current = false
   }
 
   return (

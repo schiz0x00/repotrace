@@ -150,6 +150,10 @@ model Project {
   embeddingBatchSize  Int?
   embeddingVersion    Int? // increments when the model changes; never mixed in one collection
 
+  // Paths left out of the index on top of the built-in skip rules; syntax in
+  // src/lib/indexing/exclude.ts.
+  excludePatterns String[] @default([])
+
   repository    Repository?
   files         File[]
   symbols       Symbol[]

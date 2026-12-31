@@ -196,6 +196,54 @@ describe.runIf(run)("indexing pipeline", () => {
     expect(file!.hash).not.toBe("");
   });
 
+  it("removes excluded files from both indexes and restores them when the list is cleared", async () => {
+    const { runIndexJob } = await import("@/lib/indexing/pipeline");
+    const { prisma } = await import("@/lib/prisma");
+    const { countVectors } = await import("@/lib/qdrant");
+    const db = prisma();
+    const excluded = { projectId, path: { startsWith: "src/orders/" } };
+    const setPatterns = (excludePatterns: string[]) =>
+      db.project.update({ where: { id: projectId }, data: { excludePatterns } });
+    const chunksBefore = await db.chunk.count({ where: { projectId } });
+    const excludedChunks = await db.chunk.count({ where: { file: excluded } });
+    expect(excludedChunks).toBeGreaterThan(0);
+
+    const expectExcluded = async () => {
+      expect(await db.file.count({ where: excluded })).toBe(0);
+      expect(await db.chunk.count({ where: { projectId } })).toBe(chunksBefore - excludedChunks);
+      expect(await countVectors(projectId)).toBe(chunksBefore - excludedChunks);
+    };
+    const expectRestored = async () => {
+      expect(await db.file.count({ where: excluded })).toBe(2);
+      expect(await db.chunk.count({ where: { projectId } })).toBe(chunksBefore);
+      expect(await countVectors(projectId)).toBe(chunksBefore);
+    };
+
+    await setPatterns(["src/orders"]);
+    const removal = await runIndexJob({ projectId, mode: "initial" });
+    expect(removal.filesDeleted).toBe(2);
+    expect(removal.filesProcessed).toBe(0);
+    expect(removal.filesSkipped).toBe(3);
+    await expectExcluded();
+
+    await setPatterns([]);
+    const restored = await runIndexJob({ projectId, mode: "initial" });
+    expect(restored.filesProcessed).toBe(2);
+    expect(restored.filesSkipped).toBe(3);
+    await expectRestored();
+
+    // With no new commits, an incremental run still finishes a missed cleanup.
+    await setPatterns(["src/orders/**"]);
+    const incremental = await runIndexJob({ projectId, mode: "incremental" });
+    expect(incremental.filesDeleted).toBe(2);
+    expect(incremental.filesProcessed).toBe(0);
+    await expectExcluded();
+
+    await setPatterns([]);
+    await runIndexJob({ projectId, mode: "initial" });
+    await expectRestored();
+  });
+
   it("concurrent embedding-model updates advance the embedding version separately", async () => {
     const { updateProject } = await import("@/lib/projects/service");
     const { prisma } = await import("@/lib/prisma");

@@ -3,7 +3,8 @@ import { env } from "@/lib/env";
 import { badRequest, conflict, notFound } from "@/lib/errors";
 import { isValidBranchName } from "@/lib/git/git";
 import { encryptRepoCredentials } from "@/lib/git/workspace";
-import { enqueueJob } from "@/lib/jobs/queue";
+import { excludePatternError, normalizeExcludePattern } from "@/lib/indexing/exclude";
+import { addToQueue, enqueueJob } from "@/lib/jobs/queue";
 import { prisma } from "@/lib/prisma";
 import type { Prisma } from "@/generated/prisma/client";
 import type { ProjectProvider } from "@/generated/prisma/enums";
@@ -48,6 +49,22 @@ const embeddingFields = {
   batchSize: z.number().int().min(1).max(512),
 };
 
+const excludePatternSchema = z
+  .string()
+  .trim()
+  .max(500, "exclude patterns are limited to 500 characters")
+  .transform((raw, ctx) => {
+    const pattern = normalizeExcludePattern(raw);
+    const error = excludePatternError(pattern);
+    if (error) ctx.addIssue({ code: "custom", message: `Invalid exclude pattern ${JSON.stringify(raw)}: ${error}` });
+    return pattern;
+  });
+
+const excludePatternsSchema = z
+  .array(excludePatternSchema)
+  .max(100, "at most 100 exclude patterns are allowed")
+  .transform((patterns) => [...new Set(patterns)]);
+
 export const createProjectSchema = z.object({
   name: z.string().trim().min(1).max(120),
   description: z.string().max(2000).nullish(),
@@ -56,6 +73,7 @@ export const createProjectSchema = z.object({
   defaultBranch: branchSchema.optional(),
   credentials: credentialsSchema.nullish(),
   embedding: z.object(embeddingFields).partial().optional(),
+  excludePatterns: excludePatternsSchema.optional(),
 });
 
 export const updateProjectSchema = z
@@ -66,6 +84,8 @@ export const updateProjectSchema = z
     repoUrl: z.string().min(1).max(2048),
     /** null removes stored credentials. */
     credentials: credentialsSchema.nullable(),
+    /** Replaces the whole list; [] clears it. */
+    excludePatterns: excludePatternsSchema,
     /** A null field clears that per-project override (falls back to env). */
     embedding: z
       .object({
@@ -194,6 +214,7 @@ export async function createProject(input: ProjectInput) {
           provider,
           repoUrl: url,
           defaultBranch: branch,
+          excludePatterns: input.excludePatterns,
           embeddingProvider: input.embedding?.provider,
           embeddingApiUrl: input.embedding?.apiUrl,
           embeddingApiKeyEnc,
@@ -228,7 +249,7 @@ export async function updateProject(projectId: string, input: ProjectUpdate) {
   // version+1, mixing vectors from different models under one version.
   // The advisory lock is transaction-scoped (the pattern enqueueJob and
   // the worker's claimJob use), so it is held until the update commits.
-  return await db.$transaction(async (tx) => {
+  const { project, indexJobId } = await db.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"project-embedding:" + projectId}))`;
 
     const data: Prisma.ProjectUpdateInput = {};
@@ -282,8 +303,21 @@ export async function updateProject(projectId: string, input: ProjectUpdate) {
     }
     if (Object.keys(repo).length > 0) data.repository = { update: repo };
 
+    let excludesChanged = false;
+    if (input.excludePatterns !== undefined) {
+      data.excludePatterns = input.excludePatterns;
+      const current = await tx.project.findUnique({
+        where: { id: projectId },
+        select: { excludePatterns: true },
+      });
+      if (!current) throw notFound("project_not_found", "Project not found");
+      // Order has no effect on what is excluded.
+      excludesChanged = !sameMembers(current.excludePatterns, input.excludePatterns);
+    }
+
+    let project;
     try {
-      return await tx.project.update({
+      project = await tx.project.update({
         where: { id: projectId },
         data,
         include: { repository: true },
@@ -292,7 +326,52 @@ export async function updateProject(projectId: string, input: ProjectUpdate) {
       if ((err as { code?: string })?.code === "P2025") throw notFound("project_not_found", "Project not found");
       throw err;
     }
+    if (!excludesChanged) return { project, indexJobId: null };
+
+    // Always a new job, never a deduplicated one: a running job has already
+    // read the old list, and a queued one could be claimed before this
+    // commits. Jobs of a project run one at a time, so this one has the last
+    // word, and it is cheap because unchanged files are skipped by hash.
+    const job = await tx.job.create({
+      data: { projectId, type: "initial_index", status: "queued", metadata: { source: "exclude_patterns" } },
+      select: { id: true },
+    });
+    return { project, indexJobId: job.id };
   });
+
+  if (indexJobId) await tryEnqueueIndexJob(projectId, indexJobId);
+  return { ...project, indexJobId };
+}
+
+/** How long a saved update waits for Redis before answering without it. */
+const ENQUEUE_TIMEOUT_MS = 3_000;
+
+/**
+ * Unlike enqueueJob, leaves the row `queued` when Redis cannot be reached: the
+ * worker's reconciliation picks it up later. Failing the request would lose
+ * the cleanup, because a retried update sees no change. The wait is bounded
+ * because a queue that has never connected does not reject, it stays pending.
+ */
+async function tryEnqueueIndexJob(projectId: string, jobId: string): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      addToQueue({ jobId, projectId, type: "initial_index" }),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ENQUEUE_TIMEOUT_MS);
+      }),
+    ]);
+  } catch {
+    // Reconciliation covers this too.
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function sameMembers(a: readonly string[], b: readonly string[]): boolean {
+  const left = new Set(a);
+  const right = new Set(b);
+  return left.size === right.size && [...left].every((item) => right.has(item));
 }
 
 /** Enqueues asynchronous teardown (vectors, workspace, rows) in the worker. */
@@ -378,6 +457,7 @@ export function projectToDto(project: ProjectWithRepository) {
     provider: project.provider,
     repoUrl: project.repoUrl,
     defaultBranch: project.defaultBranch,
+    excludePatterns: project.excludePatterns,
     status: project.status,
     createdAt: project.createdAt,
     updatedAt: project.updatedAt,

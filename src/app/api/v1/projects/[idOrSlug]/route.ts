@@ -23,7 +23,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ idOrS
     const { project } = await requireScopedProject(req, idOrSlug, { write: true });
     const body = updateProjectSchema.parse(await jsonBody(req));
     const updated = await updateProject(project.id, body);
-    return json({ project: projectToDto(updated) });
+    return json({ project: projectToDto(updated), indexJobId: updated.indexJobId });
   })(request);
 }
 

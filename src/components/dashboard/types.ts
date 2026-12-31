@@ -24,6 +24,7 @@ export interface ProjectDto {
   provider: string
   repoUrl: string
   defaultBranch: string
+  excludePatterns: string[]
   status: string
   createdAt: string
   updatedAt: string
@@ -222,6 +223,19 @@ export interface WebhookInfo {
   secretSource: "environment" | "project"
   events: string[]
   contentType: string
+}
+
+/** A textarea with one exclude pattern per line; blank lines are ignored. */
+export function parsePatternLines(text: string): string[] {
+  return text.split("\n").map((line) => line.trim()).filter(Boolean)
+}
+
+/** An API error's message, spelled out when exclude patterns were rejected. */
+export function apiErrorMessage(body: unknown, fallback: string): string {
+  const error = (body as { error?: { message?: string; details?: unknown } } | null)?.error
+  const details = Array.isArray(error?.details) ? (error.details as { path?: string; message?: string }[]) : []
+  const patternErrors = details.filter((d) => d.path?.startsWith("excludePatterns")).map((d) => d.message)
+  return patternErrors.length > 0 ? patternErrors.join("; ") : (error?.message ?? fallback)
 }
 
 export function formatNumber(n: number): string {

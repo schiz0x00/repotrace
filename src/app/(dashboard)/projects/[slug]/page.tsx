@@ -102,6 +102,7 @@ export default async function ProjectDetailPage({ params }: { params: Promise<{ 
 
       <ProjectTabs
         slug={project.slug}
+        excludePatterns={project.excludePatterns}
         embedding={project.embedding}
         stats={stats}
         indexStatus={indexStatus}

@@ -9,6 +9,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { Textarea } from "@/components/ui/textarea"
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import {
   Dialog,
@@ -49,7 +50,7 @@ import {
   RotateCcwIcon,
 } from "lucide-react"
 import type { FileDto, IndexStatus, JobDto, ProjectEmbedding, ProjectStats, SearchResponse, SymbolDto, WebhookInfo } from "@/components/dashboard/types"
-import { formatBytes, formatNumber, formatRelative, jobResultSummary } from "@/components/dashboard/types"
+import { apiErrorMessage, formatBytes, formatNumber, formatRelative, jobResultSummary, parsePatternLines } from "@/components/dashboard/types"
 
 function PanelCard({ title, description, action, children }: { title: string; description?: string; action?: React.ReactNode; children: React.ReactNode }) {
   return (
@@ -721,13 +722,93 @@ function JobsTab({ slug }: { slug: string }) {
 }
 
 
+function ExcludedPathsCard({ slug, excludePatterns }: { slug: string; excludePatterns: string[] }) {
+  const router = useRouter()
+  const [saved, setSaved] = React.useState(excludePatterns)
+  const [text, setText] = React.useState(excludePatterns.join("\n"))
+  const [busy, setBusy] = React.useState(false)
+  const [error, setError] = React.useState<string | null>(null)
+
+  const save = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (busy) return
+    const patterns = parsePatternLines(text)
+    if (patterns.join("\n") === saved.join("\n")) {
+      setError(null)
+      toast("No changes to save.")
+      return
+    }
+
+    setBusy(true)
+    setError(null)
+    try {
+      const res = await fetch(`/api/v1/projects/${slug}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ excludePatterns: patterns }),
+      })
+      if (!res.ok) {
+        setError(apiErrorMessage(await res.json().catch(() => null), "Could not save excluded paths."))
+      } else {
+        const { project, indexJobId } = (await res.json()) as {
+          project: { excludePatterns: string[] }
+          indexJobId: string | null
+        }
+        setSaved(project.excludePatterns)
+        setText(project.excludePatterns.join("\n"))
+        toast.success(indexJobId ? "Excluded paths saved — indexing queued." : "Excluded paths saved.")
+        router.refresh()
+      }
+    } catch {
+      setError("Could not save excluded paths. Please try again.")
+    }
+    setBusy(false)
+  }
+
+  return (
+    <PanelCard title="Excluded paths" description="Files matching these patterns are not indexed.">
+      <form onSubmit={save} className="flex flex-col gap-3 px-3! py-3!">
+        {error && (
+          <Alert variant="destructive">
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="exclude-patterns">Patterns, one per line</Label>
+          <Textarea
+            id="exclude-patterns"
+            rows={5}
+            spellCheck={false}
+            className="font-mono! text-xs!"
+            placeholder={"docs/archive\n**/*.generated.ts"}
+            value={text}
+            onChange={(event) => setText(event.target.value)}
+            aria-describedby="exclude-patterns-help"
+          />
+          <p id="exclude-patterns-help" className="text-xs text-muted-foreground">
+            Patterns start at the repository root: <code>*.ts</code> matches only root files, while{" "}
+            <code>**/*.ts</code> matches at any depth. A folder excludes everything below it. Built-in skip rules
+            still apply. Excluded files also disappear from search and <code>get_file</code>.
+          </p>
+        </div>
+        <Button type="submit" disabled={busy}>
+          {busy && <Loader2Icon className="size-4 animate-spin" />}
+          Save excluded paths
+        </Button>
+      </form>
+    </PanelCard>
+  )
+}
+
 function SettingsTab({
   slug,
+  excludePatterns,
   embedding,
   indexStatus,
   webhook,
 }: {
   slug: string
+  excludePatterns: string[]
   embedding: ProjectEmbedding
   indexStatus: IndexStatus
   webhook: WebhookInfo
@@ -871,6 +952,8 @@ function SettingsTab({
         </form>
       </PanelCard>
 
+      <ExcludedPathsCard slug={slug} excludePatterns={excludePatterns} />
+
       <PanelCard title="Webhook" description="GitHub push events keep this repository in sync.">
         <div className="flex flex-col gap-3 px-3! py-3!">
           <div className="flex flex-col gap-1.5">
@@ -954,6 +1037,7 @@ function SettingsTab({
 
 export function ProjectTabs({
   slug,
+  excludePatterns,
   embedding,
   stats,
   indexStatus,
@@ -961,6 +1045,7 @@ export function ProjectTabs({
   webhook,
 }: {
   slug: string
+  excludePatterns: string[]
   embedding: ProjectEmbedding
   stats: ProjectStats
   indexStatus: IndexStatus
@@ -995,6 +1080,7 @@ export function ProjectTabs({
       <TabsContent value="settings">
         <SettingsTab
           slug={slug}
+          excludePatterns={excludePatterns}
           embedding={embedding}
           indexStatus={indexStatus}
           webhook={webhook}

@@ -31,6 +31,7 @@ import {
 import { Separator } from "@/components/ui/separator"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Loader2Icon, ChevronDownIcon, PlusIcon } from "lucide-react"
+import { apiErrorMessage, parsePatternLines } from "@/components/dashboard/types"
 
 const PROVIDERS = [
   { value: "generic", label: "Generic (http / ssh / file)" },
@@ -44,10 +45,14 @@ export function NewProjectDialog() {
   const [open, setOpen] = React.useState(false)
   const [pending, setPending] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
+  // State, not form data: a collapsed section unmounts its fields, and losing
+  // this one would index paths that were meant to be left out.
+  const [excludeText, setExcludeText] = React.useState("")
 
   const reset = () => {
     setError(null)
     setPending(false)
+    setExcludeText("")
   }
 
   // Ref guard (not just `pending` state): two rapid submits before React
@@ -90,6 +95,7 @@ export function NewProjectDialog() {
     if (dimensions !== undefined) embedding.dimensions = dimensions
     if (batchSize !== undefined) embedding.batchSize = batchSize
     const credentials = text("token")
+    const excludePatterns = parsePatternLines(excludeText)
     const body = {
       name: text("name"),
       description: text("description") || null,
@@ -98,6 +104,7 @@ export function NewProjectDialog() {
       defaultBranch: text("defaultBranch") || undefined,
       credentials: credentials ? { token: credentials } : undefined,
       embedding: Object.keys(embedding).length > 0 ? embedding : undefined,
+      excludePatterns: excludePatterns.length > 0 ? excludePatterns : undefined,
     }
 
     setPending(true)
@@ -117,7 +124,7 @@ export function NewProjectDialog() {
     }
     if (!res.ok) {
       const json = await res.json().catch(() => null)
-      setError((json as { error?: { message?: string } })?.error?.message ?? "Could not create project.")
+      setError(apiErrorMessage(json, "Could not create project."))
       setPending(false)
       submitInFlight.current = false
       return
@@ -203,9 +210,25 @@ export function NewProjectDialog() {
           <Collapsible>
             <CollapsibleTrigger render={<Button variant="ghost" size="sm" className="gap-1! text-muted-foreground" />}>
               <ChevronDownIcon />
-              Optional credentials &amp; embedding overrides
+              Optional credentials, exclusions &amp; embedding overrides
             </CollapsibleTrigger>
             <CollapsibleContent className="flex flex-col gap-3 pt-2">
+              <Label htmlFor="excludePatterns">Excluded paths</Label>
+              <Textarea
+                id="excludePatterns"
+                rows={3}
+                spellCheck={false}
+                className="min-h-16! font-mono! text-xs!"
+                placeholder={"docs/archive\n**/*.generated.ts"}
+                value={excludeText}
+                onChange={(event) => setExcludeText(event.target.value)}
+                aria-describedby="excludePatterns-help"
+              />
+              <p id="excludePatterns-help" className="text-xs text-muted-foreground">
+                One pattern per line, from the repository root (use <code>**/</code> for any depth). Matching files
+                are never indexed.
+              </p>
+              <Separator />
               <Label htmlFor="token">Access token</Label>
               <Input id="token" name="token" type="password" placeholder="For private repositories" autoComplete="off" />
               <Separator />

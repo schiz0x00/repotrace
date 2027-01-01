@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { compileExcludePatterns } from "@/lib/indexing/exclude";
 import { parseFile, preloadGrammars, type ParsedFile } from "@/lib/indexing/parser";
 import {
   EmbeddingNotConfiguredError,
@@ -120,6 +121,8 @@ interface RunState {
   mode: IndexMode;
   result: IndexResult;
   known: Map<string, KnownFile>;
+  /** The project's own exclude patterns, as read when the job started. */
+  isExcluded: (path: string) => boolean;
   signal?: AbortSignal;
 }
 
@@ -152,6 +155,7 @@ async function indexProject(ctx: IndexJobContext): Promise<IndexResult> {
     throw new Error(`Project ${ctx.projectId} has no repository configured`);
   }
   const repo = project.repository;
+  const isExcluded = compileExcludePatterns(project.excludePatterns);
   const cancelled = async () => {
     if (ctx.isCancelled && (await ctx.isCancelled())) throw new CancelledError();
   };
@@ -200,7 +204,11 @@ async function indexProject(ctx: IndexJobContext): Promise<IndexResult> {
     // Files that failed last time are retried even when git reports no change.
     const touched = new Set(changes.map((c) => c.path));
     for (const [path, file] of known) {
-      if (file.status === "failed" && !touched.has(path)) changes.push({ status: "M", path });
+      if (touched.has(path)) continue;
+      // Indexed paths that are excluded by now go, which finishes the work of
+      // a cleanup job that was cancelled or failed.
+      if (isExcluded(path)) changes.push({ status: "D", path });
+      else if (file.status === "failed") changes.push({ status: "M", path });
     }
   } else {
     // Full scan (first index, explicit full/reembed, or rewritten history):
@@ -225,6 +233,7 @@ async function indexProject(ctx: IndexJobContext): Promise<IndexResult> {
     embedding,
     mode: ctx.mode,
     known,
+    isExcluded,
     signal: ctx.signal,
     result: {
       filesProcessed: 0,
@@ -302,7 +311,7 @@ async function processFile(state: RunState, path: string): Promise<FileOutcome> 
   const { workspace, repositoryId, projectId, commit, embedding, mode, result, known, signal } = state;
   const db = prisma();
 
-  if (shouldSkipPath(path)) return dropPath(state, path);
+  if (shouldSkipPath(path) || state.isExcluded(path)) return dropPath(state, path);
 
   const absolute = join(workspace, path);
   let size: number;

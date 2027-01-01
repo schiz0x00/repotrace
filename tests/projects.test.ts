@@ -197,6 +197,47 @@ describe("embedding apiUrl validation in project schemas", () => {
   });
 });
 
+describe("exclude patterns in project schemas", () => {
+  const project = { name: "Demo", repoUrl: "https://github.com/owner/repo" };
+  const schemas = [
+    (excludePatterns: unknown) => createProjectSchema.safeParse({ ...project, excludePatterns }),
+    (excludePatterns: unknown) => updateProjectSchema.safeParse({ excludePatterns }),
+  ];
+
+  it("normalises patterns and drops duplicates, keeping order", () => {
+    for (const parse of schemas) {
+      const result = parse([" /docs/ ", "./src/gen", "**/*.snap", "docs"]);
+      expect(result.data?.excludePatterns).toEqual(["docs", "src/gen", "**/*.snap"]);
+    }
+  });
+
+  it("accepts an empty list and leaves an omitted one out", () => {
+    for (const parse of schemas) expect(parse([]).data?.excludePatterns).toEqual([]);
+    expect(createProjectSchema.parse(project)).not.toHaveProperty("excludePatterns");
+    expect(updateProjectSchema.parse({ name: "x" })).not.toHaveProperty("excludePatterns");
+  });
+
+  it("rejects invalid patterns with a message naming the pattern", () => {
+    for (const parse of schemas) {
+      for (const pattern of ["", "  ", "/", "./", "!a", "a\\b", "a\tb", "a//b", "//a", "../a", "foo**"]) {
+        expect(parse([pattern]).success, JSON.stringify(pattern)).toBe(false);
+      }
+      expect(parse(["!keep"]).error?.issues[0].message).toMatch(/"!keep".*negated/);
+    }
+  });
+
+  it("enforces the size limits", () => {
+    const many = (count: number) => Array.from({ length: count }, (_, i) => `dir-${i}`);
+    for (const parse of schemas) {
+      expect(parse(many(100)).success).toBe(true);
+      expect(parse(many(101)).success).toBe(false);
+      expect(parse(["a".repeat(500)]).success).toBe(true);
+      expect(parse(["a".repeat(501)]).success).toBe(false);
+      expect(parse("docs").success).toBe(false);
+    }
+  });
+});
+
 describe("createProject validation", () => {
   it("rejects an invalid repository URL before touching the database", async () => {
     try {
